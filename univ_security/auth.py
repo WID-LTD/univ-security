@@ -196,7 +196,8 @@ class AuthEngine:
                 while True:
                     cycle_deadline = deadline if not is_lock else min(deadline, time.monotonic() + 2.2)
                     try:
-                        cap = capture_frames(cam, self.illumination, cycle_deadline)
+                        cap = capture_frames(cam, self.illumination, cycle_deadline, user=user,
+                                             profiles_path=self.gallery.data_dir / "light_lab.json")
                     except Exception as exc:
                         if not is_lock:
                             self.gallery.audit({"event": "authenticate", "user": user,

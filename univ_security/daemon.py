@@ -295,7 +295,62 @@ class AuthServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
                 return {"ok": True, "policy": pol}
             except Exception as exc:
                 return {"ok": False, "status": "error", "message": str(exc)}
+        if cmd == "save_light_profile":
+            prof = req.get("profile")
+            if not isinstance(prof, dict):
+                return {"ok": False, "status": "bad_request", "message": "profile required"}
+            user = str(prof.get("user", ""))
+            target_uid = _user_uid(user)
+            if not (uid == 0 or (target_uid is not None and uid == target_uid)):
+                return {"ok": False, "status": "forbidden", "message": "not authorized"}
+            clean = {}
+            for k in ("timestamp", "label", "light_class", "user"):
+                clean[k] = str(prof.get(k, ""))[:80]
+            for k in ("epoch", "mean", "center", "p95", "clipped", "face_luma"):
+                try:
+                    clean[k] = None if prof.get(k) is None else float(prof.get(k))
+                except (TypeError, ValueError):
+                    clean[k] = None
+            for k in ("face_size", "exposure", "gain", "brightness", "contrast"):
+                try:
+                    clean[k] = int(prof.get(k, 0))
+                except (TypeError, ValueError):
+                    clean[k] = 0
+            path = st.gallery.data_dir / "light_lab.json"
+            data = {"profiles": []}
+            try:
+                if path.exists():
+                    loaded = json.loads(path.read_text())
+                    if isinstance(loaded, dict) and isinstance(loaded.get("profiles"), list):
+                        data = loaded
+            except Exception:
+                data = {"profiles": []}
+            data["profiles"].append(clean)
+            data["profiles"] = data["profiles"][-400:]
+            try:
+                tmp = path.with_suffix(".tmp")
+                tmp.write_text(json.dumps(data, separators=(",", ":")))
+                os.chmod(tmp, 0o600)
+                os.replace(tmp, path)
+                st.gallery.audit({"event": "save_light_profile", "user": user,
+                                  "label": clean["label"], "light_class": clean["light_class"],
+                                  "exposure": clean["exposure"], "gain": clean["gain"]})
+            except Exception as exc:
+                return {"ok": False, "status": "error", "message": str(exc)}
+            return {"ok": True, "saved": len(data["profiles"])}
+        if cmd == "list_light_profiles":
+            path = st.gallery.data_dir / "light_lab.json"
+            try:
+                data = json.loads(path.read_text()) if path.exists() else {"profiles": []}
+            except Exception:
+                data = {"profiles": []}
+            user = req.get("user")
+            profs = data.get("profiles", [])
+            if user:
+                profs = [p for p in profs if p.get("user") == user]
+            return {"ok": True, "profiles": profs[-200:]}
         if cmd == "delete":
+
             user = str(req.get("user", ""))
             target_uid = _user_uid(user)
             if not (uid == 0 or (target_uid is not None and uid == target_uid)):

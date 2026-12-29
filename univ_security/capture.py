@@ -1,8 +1,10 @@
 """Capture protocol: probe → route (normal / glare / dark) → bounded frame burst."""
 from __future__ import annotations
 
+import json
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -20,10 +22,33 @@ class CaptureResult:
     capture_ms: float = 0.0
 
 
-def capture_frames(cam: Camera, illum, deadline: float) -> CaptureResult:
-    """Probe the scene and capture frames with exposure/illumination strategy."""
+def _load_profiles(profiles_path, user: str | None) -> list[dict]:
+    if not profiles_path:
+        return []
+    try:
+        data = json.loads(Path(profiles_path).read_text())
+        profs = data.get("profiles", []) if isinstance(data, dict) else []
+    except Exception:
+        return []
+    if user:
+        own = [p for p in profs if p.get("user") == user]
+        if own:
+            profs = own
+    profs = sorted((p for p in profs if isinstance(p, dict) and p.get("exposure")),
+                   key=lambda p: p.get("epoch") or 0.0, reverse=True)
+    return profs
+
+
+def capture_frames(cam: Camera, illum, deadline: float, user: str | None = None,
+                   profiles_path=None) -> CaptureResult:
+    """Probe the scene and capture frames with exposure/illumination strategy.
+
+    Tuned scenarios saved from the Light Lab dashboard are automatically used as
+    the first exposure candidates for glare/normal/dark lighting.
+    """
     t0 = time.monotonic()
     res = CaptureResult()
+    profiles = _load_profiles(profiles_path, user)
     try:
         cam.set_auto()
         # settle auto-exposure
@@ -38,25 +63,46 @@ def capture_frames(cam: Camera, illum, deadline: float) -> CaptureResult:
 
         if st["center"] < 38.0 or st["p95"] < 70.0:
             res.mode = "dark"
+            saved = next((p for p in profiles if p.get("light_class") == "dark"), None)
             with illum.boost() as info:
                 res.boost = dict(info)
-                cam.set_manual(exposure=220, gain=6)
-                time.sleep(0.08)
-                frames = cam.grab(5, deadline)
-                if time.monotonic() < deadline - 0.15:
-                    cam.set_manual(exposure=320, gain=8)
-                    frames.extend(cam.grab(3, deadline))
+                if saved:
+                    cam.set_manual(exposure=int(saved.get("exposure") or 220), gain=int(saved.get("gain") or 6))
+                    cam.v4l2_set(brightness=int(saved.get("brightness") or 0), contrast=int(saved.get("contrast") or 0),
+                                 saturation=64, backlight_compensation=0)
+                    time.sleep(0.08)
+                    frames = cam.grab(5, deadline)
+                else:
+                    cam.set_manual(exposure=220, gain=6)
+                    time.sleep(0.08)
+                    frames = cam.grab(5, deadline)
+                    if time.monotonic() < deadline - 0.15:
+                        cam.set_manual(exposure=320, gain=8)
+                        frames.extend(cam.grab(3, deadline))
                 res.frames = frames
         elif st["clipped"] > 0.02 or st["mean"] > 215.0 or st["p95"] >= 252.0:
             res.mode = "glare"
-            # Strong-light strategy: gain 1, manual bracket from the sensor minimum
-            # (0.9 ms) upward; discard settle frames after each exposure change.
+            # Tuned Light-Lab glare profiles first, then default minimum-exposure bracket.
+            settings: list[tuple[int, int, int, int]] = []
+            for p in profiles:
+                if p.get("light_class") != "glare":
+                    continue
+                t = (int(p.get("exposure") or 9), int(p.get("gain") or 1),
+                     max(-64, min(64, int(p.get("brightness") or 0))),
+                     max(0, min(95, int(p.get("contrast") or 0))))
+                if t not in settings:
+                    settings.append(t)
+                if len(settings) >= 4:
+                    break
+            for t in ((9, 1, 0, 0), (14, 1, 0, 0), (24, 1, 0, 0), (45, 1, 0, 0), (90, 1, 0, 0)):
+                if t not in settings:
+                    settings.append(t)
             frames: list[np.ndarray] = []
-            for exp in (9, 14, 24, 45, 90):
+            for exp, gain, br, ct in settings:
                 if time.monotonic() >= deadline - 0.15:
                     break
-                cam.set_manual(exposure=exp, gain=1)
-                cam.v4l2_set(brightness=-16, contrast=-8, saturation=0)
+                cam.set_manual(exposure=exp, gain=gain)
+                cam.v4l2_set(brightness=br, contrast=ct, saturation=64, backlight_compensation=0)
                 cam.grab(2, deadline)          # let exposure settle
                 got = cam.grab(2, deadline)
                 if got:
@@ -70,13 +116,18 @@ def capture_frames(cam: Camera, illum, deadline: float) -> CaptureResult:
                     frames.append(g)
             # restore neutral image controls for later attempts
             cam.v4l2_set(brightness=0, contrast=0, saturation=64)
-            # clipped probe as a last resort
             frames.append(probe)
             res.frames = frames
         else:
             res.mode = "normal"
-            cam.set_manual(exposure=90, gain=2)
-            cam.v4l2_set(brightness=0, contrast=0, saturation=64)
+            saved = next((p for p in profiles if p.get("light_class") == "normal"), None)
+            if saved:
+                cam.set_manual(exposure=int(saved.get("exposure") or 90), gain=int(saved.get("gain") or 2))
+                cam.v4l2_set(brightness=int(saved.get("brightness") or 0), contrast=int(saved.get("contrast") or 0),
+                             saturation=64, backlight_compensation=0)
+            else:
+                cam.set_manual(exposure=90, gain=2)
+                cam.v4l2_set(brightness=0, contrast=0, saturation=64)
             time.sleep(0.02)
             frames = cam.grab(5, deadline)
             if not frames:

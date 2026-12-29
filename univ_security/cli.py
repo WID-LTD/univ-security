@@ -160,6 +160,11 @@ def cmd_gui(args) -> None:
     sys.exit(gui_main(["--wizard", args.wizard] if getattr(args, "wizard", None) else []))
 
 
+def cmd_lab(args) -> None:
+    from .lab import main as lab_main
+    sys.exit(lab_main())
+
+
 def cmd_face_status(args) -> None:
     user = args.user or os.environ.get("USER", "")
     try:
@@ -241,6 +246,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--wizard", choices=["face", "glasses", "mask", "fingerprint"], default=None,
                    help="open a single enrollment wizard directly")
     s.set_defaults(func=cmd_gui)
+
+    s = sub.add_parser("lab", help="open the Light Lab dashboard (sunlight/exposure engineering)")
+    s.set_defaults(func=cmd_lab)
 
     s = sub.add_parser("face-status", help="show Facial Scan enrollment status for a user")
     s.add_argument("--user", default=os.environ.get("USER", ""))
