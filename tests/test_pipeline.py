@@ -46,8 +46,8 @@ class DummyIllumination:
 
 class PolicyAndRoutingTests(unittest.TestCase):
     def test_rate_limiter_pauses_after_failures(self):
-        if not HAVE_DEPS:
-            self.skipTest("deps missing")
+        if not (HAVE_DEPS and HAVE_MODELS):
+            self.skipTest("deps/models missing")
         with tempfile.TemporaryDirectory() as td:
             pol = Policy(max_face_failures=2, failure_window_s=60, rate_limit_pause_s=30)
             g = Gallery(data_dir=Path(td), policy=pol)
