@@ -123,10 +123,10 @@ def capture_frames(cam: Camera, illum, deadline: float, user: str | None = None,
                         # Still dark even at full panel brightness: bracket high
                         # exposure/gain manually so the face gets real photons.
                         for exp, gain in ((200, 5), (340, 8), (580, 8)):
-                            if time.monotonic() >= deadline - 0.12:
+                            if time.monotonic() >= deadline - 0.08:
                                 break
                             cam.set_manual(exposure=exp, gain=gain)
-                            time.sleep(0.04)
+                            time.sleep(0.05)
                             got = cam.grab(2, deadline)
                             if not got:
                                 break

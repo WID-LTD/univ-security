@@ -119,7 +119,7 @@ class FaceEngine:
         if dets:
             return frame_bgr, dets, "raw"
         from .light_edit import gamma_lift
-        gammas = (0.65, 0.50, 0.38) if thorough else (0.55, 0.38)
+        gammas = (0.65, 0.50, 0.38, 0.25) if thorough else (0.55, 0.38, 0.25)
         for gamma in gammas:
             work = gamma_lift(frame_bgr, gamma)
             dets = self.detect(work)

@@ -313,7 +313,7 @@ class AuthEngine:
                                 pass
                         try:
                             views, _fill2, _q2, cinfo = self.engine.embedding_views(
-                                work_frame, det, relight=False)
+                                work_frame, det, relight=True)
                             probs = self.engine.liveness_probs(work_frame, (det.x, det.y, det.w, det.h))
                             geom = landmark_geometry(det.landmarks)
                             live_mesh = self.engine.face_mesh(work_frame, det) if mesh_enrolled else None
@@ -322,17 +322,24 @@ class AuthEngine:
                         infer_ms += (time.monotonic() - t_inf) * 1000.0
                         real = float(probs[1])
                         geom_dist = self.gallery.geometry_distance(gallery, geom)
-                        if geom_dist is not None and geom_dist > self.policy.geometry_max_dist:
-                            # Eye/nose/mouth layout does not match the enrolled person.
-                            geometry_blocked = True
-                            continue
+                        if geom_dist is not None:
+                            geom_limit = self.policy.geometry_max_dist
+                            if mode in ("dark", "backlit"):
+                                geom_limit = max(self.policy.geometry_max_dist, 0.30)
+                            if geom_dist > geom_limit:
+                                geometry_blocked = True
+                                continue
                         mesh_dist = None
                         if mesh_enrolled and live_mesh is not None:
                             from .mesh import best_mesh_distance
                             mesh_dist = best_mesh_distance(mesh_packet, live_mesh[1])
-                            if mesh_dist is not None and mesh_dist > self.policy.mesh_max_dist:
-                                mesh_blocked = True
-                                continue
+                            if mesh_dist is not None:
+                                mesh_limit = self.policy.mesh_max_dist
+                                if mode in ("dark", "backlit"):
+                                    mesh_limit = max(self.policy.mesh_max_dist, 0.55)
+                                if mesh_dist > mesh_limit:
+                                    mesh_blocked = True
+                                    continue
                         # Try raw / relit / colour-normalised embeddings and keep the best.
                         best_view = None
                         for tag, _aligned, emb_v in views:
@@ -363,7 +370,13 @@ class AuthEngine:
                                 "face_size": q["size"], "sharpness": round(q["sharpness"], 1),
                             }
                         if m["sim"] >= self.policy.match_threshold:
-                            if real >= self.policy.liveness_threshold:
+                            # Dark/noisy frames can make MiniFASNet less reliable;
+                            # lower the liveness bar in dark/backlit mode so a
+                            # genuine face in poor light still unlocks.
+                            live_thr = self.policy.liveness_threshold
+                            if mode in ("dark", "backlit"):
+                                live_thr = min(self.policy.liveness_threshold, 0.55)
+                            if real >= live_thr:
                                 adapt_reason = "not_attempted"
                                 try:
                                     _, adapt_reason = self.gallery.maybe_adapt(user, gallery, emb, m)

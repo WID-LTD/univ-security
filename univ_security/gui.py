@@ -853,7 +853,10 @@ class FaceEnrollWizard(QDialog):
         if primary is not None and self.engine is not None:
             live_mesh = self.engine.face_mesh(work_frame, primary)
         guide, ready = self._guidance(primary, frame.shape[1], frame.shape[0]) if self.phase == "preview" else ("", True)
-        self.preview.set_frame(frame, primary, guide)
+        # In dark mode show the brightened work_frame so the user can see
+        # themselves through the ring light instead of a near-black preview.
+        preview_frame = work_frame if self.dark_light_active else frame
+        self.preview.set_frame(preview_frame, primary, guide)
         self.preview.set_mesh(live_mesh[0] if live_mesh is not None else None)
         if live_mesh is not None:
             self.mesh.set_live_mesh(live_mesh[1])
