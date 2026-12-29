@@ -378,6 +378,9 @@ class AuthServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
                     clean[k] = int(prof.get(k, 0))
                 except (TypeError, ValueError):
                     clean[k] = 0
+            if prof.get("local_edits"):
+                from .light_edit import sanitize_edits
+                clean["local_edits"] = sanitize_edits(prof.get("local_edits"))
             path = st.gallery.data_dir / "light_lab.json"
             data = {"profiles": []}
             try:

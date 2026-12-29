@@ -9,6 +9,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from .light_edit import apply_local_edits
 from .platforms import Camera
 from .vision import FaceEngine
 
@@ -64,6 +65,7 @@ def capture_frames(cam: Camera, illum, deadline: float, user: str | None = None,
         if st["center"] < 38.0 or st["p95"] < 70.0:
             res.mode = "dark"
             saved = next((p for p in profiles if p.get("light_class") == "dark"), None)
+            edits = saved.get("local_edits") if saved else None
             with illum.boost() as info:
                 res.boost = dict(info)
                 if saved:
@@ -79,9 +81,13 @@ def capture_frames(cam: Camera, illum, deadline: float, user: str | None = None,
                     if time.monotonic() < deadline - 0.15:
                         cam.set_manual(exposure=320, gain=8)
                         frames.extend(cam.grab(3, deadline))
+                if edits:
+                    frames = [apply_local_edits(f, edits) for f in frames]
                 res.frames = frames
         elif st["clipped"] > 0.02 or st["mean"] > 215.0 or st["p95"] >= 252.0:
             res.mode = "glare"
+            tuned = next((p for p in profiles if p.get("light_class") == "glare"), None)
+            edits = tuned.get("local_edits") if tuned else None
             # Tuned Light-Lab glare profiles first, then default minimum-exposure bracket.
             settings: list[tuple[int, int, int, int]] = []
             for p in profiles:
@@ -117,10 +123,13 @@ def capture_frames(cam: Camera, illum, deadline: float, user: str | None = None,
             # restore neutral image controls for later attempts
             cam.v4l2_set(brightness=0, contrast=0, saturation=64)
             frames.append(probe)
+            if edits:
+                frames = [apply_local_edits(f, edits) for f in frames]
             res.frames = frames
         else:
             res.mode = "normal"
             saved = next((p for p in profiles if p.get("light_class") == "normal"), None)
+            edits = saved.get("local_edits") if saved else None
             if saved:
                 cam.set_manual(exposure=int(saved.get("exposure") or 90), gain=int(saved.get("gain") or 2))
                 cam.v4l2_set(brightness=int(saved.get("brightness") or 0), contrast=int(saved.get("contrast") or 0),
@@ -132,6 +141,8 @@ def capture_frames(cam: Camera, illum, deadline: float, user: str | None = None,
             frames = cam.grab(5, deadline)
             if not frames:
                 frames = probe_frames
+            if edits:
+                frames = [apply_local_edits(f, edits) for f in frames]
             res.frames = frames
     finally:
         res.capture_ms = (time.monotonic() - t0) * 1000.0

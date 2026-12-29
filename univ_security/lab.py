@@ -14,13 +14,14 @@ import numpy as np
 from PyQt6.QtCore import QRect, QTimer, Qt
 from PyQt6.QtGui import QImage, QPixmap
 from PyQt6.QtWidgets import (QApplication, QComboBox, QDoubleSpinBox, QGridLayout, QGroupBox,
-                             QHBoxLayout, QLabel, QLineEdit, QMainWindow, QPushButton,
+                             QHBoxLayout, QLabel, QLineEdit, QListWidget, QMainWindow, QPushButton,
                              QScrollArea, QSlider, QSpinBox, QTableWidget, QTableWidgetItem,
                              QVBoxLayout, QWidget)
 
 from . import APP_NAME, __version__
 from .cli import request
 from .config import MODELS_DIR
+from .light_edit import apply_local_edits, sanitize_edits
 from .platforms import Camera, find_camera
 from .vision import FaceEngine, select_primary_face
 
@@ -46,10 +47,19 @@ class CameraView(QLabel):
         super().__init__(parent)
         self.roi = None          # (x1, y1, x2, y2) in frame pixels
         self.on_roi = None       # callback(roi_or_None)
+        self.mode = "point"      # "point" = dodge/burn light points, "roi" = metering box
+        self.points: list[dict] = []
+        self.selected = -1
+        self.on_points_change = None
+        self._drag_point = None
         self._drag_start = None
         self._disp_rect = None
         self._frame_w = 640
         self._frame_h = 480
+
+    def _notify_points(self):
+        if self.on_points_change:
+            self.on_points_change()
 
     def set_display_rect(self, disp_rect, frame_w: int, frame_h: int) -> None:
         self._disp_rect = disp_rect
@@ -69,26 +79,50 @@ class CameraView(QLabel):
     def mousePressEvent(self, event):
         pt = self._to_frame(event.position())
         if pt is not None and event.button() == Qt.MouseButton.LeftButton:
-            self._drag_start = pt
+            if self.mode == "point":
+                fx = max(0.0, min(1.0, pt[0] / max(1, self._frame_w)))
+                fy = max(0.0, min(1.0, pt[1] / max(1, self._frame_h)))
+                hit = -1
+                for i, p in enumerate(self.points):
+                    r = float(p.get("radius", 0.2))
+                    if (p["x"] - fx) ** 2 + (p["y"] - fy) ** 2 <= max(0.08, r) ** 2:
+                        hit = i
+                        break
+                if hit < 0 and len(self.points) < 12:
+                    self.points.append({"x": fx, "y": fy, "radius": 0.22, "strength": 35.0})
+                    hit = len(self.points) - 1
+                if hit >= 0:
+                    self.selected = hit
+                    self._drag_point = hit
+                    self._notify_points()
+            else:
+                self._drag_start = pt
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event):
-        if self._drag_start is not None:
-            pt = self._to_frame(event.position())
-            if pt is not None:
-                x1, y1 = self._drag_start; x2, y2 = pt
-                x1, x2 = sorted((x1, x2)); y1, y2 = sorted((y1, y2))
-                if x2 - x1 >= 8 and y2 - y1 >= 8:
-                    self.roi = (x1, y1, x2, y2)
-                    if self.on_roi:
-                        self.on_roi(self.roi)
+        pt = self._to_frame(event.position())
+        if pt is not None and self._drag_point is not None:
+            p = self.points[self._drag_point]
+            p["x"] = max(0.0, min(1.0, pt[0] / max(1, self._frame_w)))
+            p["y"] = max(0.0, min(1.0, pt[1] / max(1, self._frame_h)))
+            self._notify_points()
+        elif self._drag_start is not None and pt is not None:
+            x1, y1 = self._drag_start; x2, y2 = pt
+            x1, x2 = sorted((x1, x2)); y1, y2 = sorted((y1, y2))
+            if x2 - x1 >= 8 and y2 - y1 >= 8:
+                self.roi = (x1, y1, x2, y2)
+                if self.on_roi:
+                    self.on_roi(self.roi)
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event):
-        if self._drag_start is not None:
-            self._drag_start = None
-            if self.roi and self.on_roi:
-                self.on_roi(self.roi)
+        if self._drag_point is not None or self._drag_start is not None:
+            self._drag_point = None
+            if self._drag_start is not None:
+                self._drag_start = None
+                if self.roi and self.on_roi:
+                    self.on_roi(self.roi)
+            self._notify_points()
         super().mouseReleaseEvent(event)
 
 
@@ -153,10 +187,17 @@ class LightLab(QMainWindow):
         self.preview.setStyleSheet(f"background: #050914; border: 1px solid {BORDER}; border-radius: 12px;")
         self.preview.setCursor(Qt.CursorShape.CrossCursor)
         self.preview.on_roi = self._on_roi_changed
+        self.preview.on_points_change = self._on_points_changed
         left.addWidget(self.preview, 1)
         area_row = QHBoxLayout(); area_row.setSpacing(8)
-        self.lbl_roi = QLabel("Metering area: full frame — drag a box on the preview to meter just that spot.")
-        self.lbl_roi.setObjectName("muted")
+        area_row.addWidget(QLabel("Preview drag:"))
+        self.mode_combo = QComboBox()
+        self.mode_combo.addItem("Light point (add / move)", "point")
+        self.mode_combo.addItem("Metering area (box)", "roi")
+        self.mode_combo.currentIndexChanged.connect(self._on_mode_changed)
+        area_row.addWidget(self.mode_combo)
+        self.lbl_roi = QLabel("Click preview to add a light point; drag points to move them. Use brightness (−) to reduce glare spots and (+) to lift shadow spots.")
+        self.lbl_roi.setObjectName("muted"); self.lbl_roi.setWordWrap(True)
         btn_full = QPushButton("Use full frame")
         btn_full.clicked.connect(self._clear_roi)
         area_row.addWidget(self.lbl_roi, 1); area_row.addWidget(btn_full)
@@ -218,6 +259,31 @@ class LightLab(QMainWindow):
         hint.setObjectName("muted"); hint.setWordWrap(True)
         g.addWidget(hint, 6, 0, 1, 3)
         right.addWidget(ctl)
+
+        # ---- local light editor (many dodge/burn points) ---------------
+        local = QGroupBox("Local light editor — point brighten / reduce"); lv = QVBoxLayout(local); lv.setSpacing(7)
+        linfo = QLabel("Click the preview to drop light points. Positive strength brightens that area; negative reduces glare/reflection there. Drag a point to move it (up to 12 points). Applied live to preview and saved with the snapshot.")
+        linfo.setObjectName("muted"); linfo.setWordWrap(True); lv.addWidget(linfo)
+        self.point_list = QListWidget(); self.point_list.setMaximumHeight(96)
+        self.point_list.currentRowChanged.connect(self._select_point_from_list)
+        lv.addWidget(self.point_list)
+        srow = QHBoxLayout(); srow.addWidget(QLabel("Strength"))
+        self.sl_pt_strength = QSlider(Qt.Orientation.Horizontal)
+        self.sl_pt_strength.setRange(-100, 100); self.sl_pt_strength.setValue(35); self.sl_pt_strength.setMinimumWidth(150)
+        self.lbl_pt_strength = QLabel("+35"); self.lbl_pt_strength.setFixedWidth(48)
+        srow.addWidget(self.sl_pt_strength, 1); srow.addWidget(self.lbl_pt_strength); lv.addLayout(srow)
+        rrow = QHBoxLayout(); rrow.addWidget(QLabel("Radius"))
+        self.sl_pt_radius = QSlider(Qt.Orientation.Horizontal)
+        self.sl_pt_radius.setRange(5, 60); self.sl_pt_radius.setValue(22); self.sl_pt_radius.setMinimumWidth(150)
+        self.lbl_pt_radius = QLabel("22%"); self.lbl_pt_radius.setFixedWidth(48)
+        rrow.addWidget(self.sl_pt_radius, 1); rrow.addWidget(self.lbl_pt_radius); lv.addLayout(rrow)
+        self.sl_pt_strength.valueChanged.connect(self._on_point_slider)
+        self.sl_pt_radius.valueChanged.connect(self._on_point_slider)
+        prow = QHBoxLayout()
+        b_del = QPushButton("Remove selected point"); b_clear = QPushButton("Clear all points")
+        b_del.clicked.connect(self._remove_selected_point); b_clear.clicked.connect(self._clear_points)
+        prow.addWidget(b_del); prow.addWidget(b_clear); lv.addLayout(prow)
+        right.addWidget(local)
 
         # auto tune
         tune = QGroupBox("Automatic light reduction / tuning"); t = QVBoxLayout(tune); t.setSpacing(8)
@@ -286,6 +352,9 @@ class LightLab(QMainWindow):
         frame = self.cam.read()
         if frame is None:
             return None, {}, None, None
+        edits = self.preview.points if hasattr(self, "preview") and self.preview.points else None
+        if edits:
+            frame = apply_local_edits(frame, edits)
         st = FaceEngine.luma_stats(frame)
         det = None
         fl = None
@@ -359,6 +428,74 @@ class LightLab(QMainWindow):
         self.lbl_roi.setText("Metering area: full frame — drag a box on the preview to meter just that spot.")
         self.status.setText("Metering area reset to full frame.")
 
+    # ---------------- local light points (dodge & burn) ----------------
+    def _on_mode_changed(self, *_):
+        self.preview.mode = self.mode_combo.currentData() or "point"
+        if self.preview.mode == "point":
+            self.status.setText("Preview mode: click to add light points, drag points to move them.")
+        else:
+            self.status.setText("Preview mode: drag a box to select the metering area.")
+
+    def _refresh_point_list(self) -> None:
+        self._pt_sync = True
+        try:
+            self.point_list.blockSignals(True)
+            self.point_list.clear()
+            for i, p in enumerate(self.preview.points):
+                s = int(round(p.get("strength", 0)))
+                r = int(round(p.get("radius", 0.2) * 100))
+                self.point_list.addItem(f"#{i+1}  {'+' if s >= 0 else ''}{s}  @ ({p['x']:.2f}, {p['y']:.2f})  r={r}%")
+            if 0 <= self.preview.selected < len(self.preview.points):
+                self.point_list.setCurrentRow(self.preview.selected)
+                p = self.preview.points[self.preview.selected]
+                s = int(round(p.get("strength", 0))); r = int(round(p.get("radius", 0.2) * 100))
+                self.sl_pt_strength.blockSignals(True); self.sl_pt_strength.setValue(s); self.sl_pt_strength.blockSignals(False)
+                self.sl_pt_radius.blockSignals(True); self.sl_pt_radius.setValue(max(5, min(60, r))); self.sl_pt_radius.blockSignals(False)
+                self.lbl_pt_strength.setText(f"{'+' if s >= 0 else ''}{s}")
+                self.lbl_pt_radius.setText(f"{r}%")
+            self.point_list.blockSignals(False)
+        finally:
+            self._pt_sync = False
+
+    def _on_points_changed(self) -> None:
+        self._refresh_point_list()
+        self.last_test = None
+        n = len(self.preview.points)
+        self.status.setText(f"Local light editor: {n} point(s). Live preview shows the edited light; Test Recognition scores this edited frame.")
+
+    def _select_point_from_list(self, row: int) -> None:
+        if getattr(self, "_pt_sync", False):
+            return
+        if 0 <= row < len(self.preview.points):
+            self.preview.selected = row
+            self._refresh_point_list()
+
+    def _on_point_slider(self, *_):
+        if getattr(self, "_pt_sync", False):
+            return
+        row = self.preview.selected
+        if not (0 <= row < len(self.preview.points)):
+            return
+        p = self.preview.points[row]
+        p["strength"] = float(self.sl_pt_strength.value())
+        p["radius"] = float(self.sl_pt_radius.value()) / 100.0
+        self.lbl_pt_strength.setText(f"{'+' if p['strength'] >= 0 else ''}{int(p['strength'])}")
+        self.lbl_pt_radius.setText(f"{self.sl_pt_radius.value()}%")
+        self._refresh_point_list()
+        self.last_test = None
+
+    def _remove_selected_point(self) -> None:
+        row = self.preview.selected
+        if 0 <= row < len(self.preview.points):
+            self.preview.points.pop(row)
+            self.preview.selected = min(row, len(self.preview.points) - 1)
+            self._on_points_changed()
+
+    def _clear_points(self) -> None:
+        self.preview.points.clear()
+        self.preview.selected = -1
+        self._on_points_changed()
+
     def _on_tick(self) -> None:
         frame, st, det, fl = self._sample()
         if frame is None:
@@ -402,6 +539,18 @@ class LightLab(QMainWindow):
             cv2.rectangle(vis, (x1, y1), (x2, y2), (34, 211, 238), 2)
             cv2.putText(vis, "metering area", (x1 + 4, min(vis.shape[0] - 6, y2 - 8)),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.5, (34, 211, 238), 1)
+        # local light points: green = brighten (+), red = reduce (-)
+        vh, vw = vis.shape[:2]
+        for idx, p in enumerate(self.preview.points):
+            cx = int(p["x"] * vw); cy = int(p["y"] * vh)
+            rr = max(8, int(p.get("radius", 0.2) * min(vh, vw)))
+            s = int(round(p.get("strength", 0)))
+            col = (80, 230, 130) if s >= 0 else (80, 80, 250)
+            thick = 3 if idx == self.preview.selected else 2
+            cv2.circle(vis, (cx, cy), rr, col, thick)
+            cv2.circle(vis, (cx, cy), 3, col, -1)
+            cv2.putText(vis, f"#{idx+1} {'+' if s >= 0 else ''}{s}", (cx + rr + 4, max(16, cy - 4)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, col, 2)
         rgb = cv2.cvtColor(vis, cv2.COLOR_BGR2RGB)
         h, w = rgb.shape[:2]
         img = QImage(rgb.data, w, h, 3 * w, QImage.Format.Format_RGB888).copy()
@@ -591,6 +740,7 @@ class LightLab(QMainWindow):
             "gain": int(self.sp_gain.value() if gain is None else gain),
             "brightness": int(self.sp_bright.value() if br is None else br),
             "contrast": int(self.sp_contrast.value() if ct is None else ct),
+            "local_edits": sanitize_edits(self.preview.points),
         }
         if self.last_test is not None and (time.time() - self.last_test_ts) < 8.0:
             t = self.last_test
