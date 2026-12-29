@@ -58,7 +58,7 @@ class FaceEngine:
             if not p.exists():
                 raise FileNotFoundError(f"missing model: {p}")
         self.detector = cv2.FaceDetectorYN.create(
-            str(yunet), "", (640, 480), 0.65, 0.4, 5000
+            str(yunet), "", (640, 480), 0.55, 0.4, 5000
         )
         providers = ["CPUExecutionProvider"]
         self.arc = ort.InferenceSession(str(arc), sess_options=self._so, providers=providers)
@@ -96,6 +96,51 @@ class FaceEngine:
             out.append(Detection(x, y, fw, fh, score, kps))
         out.sort(key=lambda d: d.area * d.score, reverse=True)
         return out
+
+    def detect_best(self, frame_bgr: np.ndarray, thorough: bool = False):
+        """Detect a face, retrying gamma-lifted / contrast-enhanced / resized views.
+
+        Returns (work_frame, detections, method). ``work_frame`` has the same
+        pixel coordinates as the returned detections and is the frame that
+        should be used for alignment/relighting (a gamma-lifted copy when the
+        raw frame was too dark/backlit for the detector).
+        """
+        if frame_bgr is None or frame_bgr.size == 0:
+            return frame_bgr, [], "none"
+        dets = self.detect(frame_bgr)
+        if dets:
+            return frame_bgr, dets, "raw"
+        from .light_edit import gamma_lift
+        gammas = (0.65, 0.50, 0.38) if thorough else (0.55, 0.38)
+        for gamma in gammas:
+            work = gamma_lift(frame_bgr, gamma)
+            dets = self.detect(work)
+            if dets:
+                return work, dets, f"gamma_{gamma}"
+        gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+        for clip in ((2.5, 4.5) if thorough else (3.0,)):
+            work = cv2.cvtColor(cv2.createCLAHE(clipLimit=clip, tileGridSize=(8, 8)).apply(gray),
+                                cv2.COLOR_GRAY2BGR)
+            dets = self.detect(work)
+            if dets:
+                return work, dets, f"clahe_{clip}"
+        variants = []
+        if thorough:
+            eq = cv2.equalizeHist(gray)
+            variants.append(("equalized", cv2.cvtColor(eq, cv2.COLOR_GRAY2BGR)))
+        for scale in ((1.5,) if not thorough else (1.5, 2.0, 0.65)):
+            interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR
+            big = cv2.resize(frame_bgr, None, fx=scale, fy=scale, interpolation=interp)
+            variants.append((f"scale_{scale}", big))
+        for name, work in variants:
+            dets = self.detect(work)
+            if not dets:
+                continue
+            scale = frame_bgr.shape[1] / float(work.shape[1])
+            scaled = [Detection(d.x * scale, d.y * scale, d.w * scale, d.h * scale,
+                                d.score, d.landmarks * scale) for d in dets]
+            return frame_bgr, scaled, name
+        return frame_bgr, [], "none"
 
     # -- alignment / embedding --------------------------------------------
     @staticmethod

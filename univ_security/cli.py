@@ -106,8 +106,11 @@ def cmd_doctor(args) -> None:
         except Exception as e:
             print(f"fingerprint status     ERROR {e}")
     # PAM & KDE config
-    for p in ("/etc/pam.d/kde-smartcard", "/etc/pam.d/plasmalogin", "/usr/lib/security/pam_lumenid.so"):
+    for p in ("/etc/pam.d/kde-smartcard", "/usr/lib/security/pam_lumenid.so",
+              "/usr/lib/pam.d/plasmalogin"):
         print(f"file {p:38s} {'OK' if Path(p).exists() else 'missing'}")
+    if Path("/etc/pam.d/plasmalogin").exists():
+        print("warning: /etc/pam.d/plasmalogin override exists; boot login may run biometrics before password")
     kcfg = Path.home() / ".config/kscreenlockerrc"
     if kcfg.exists():
         txt = kcfg.read_text(errors="ignore")

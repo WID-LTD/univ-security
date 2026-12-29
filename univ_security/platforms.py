@@ -136,7 +136,15 @@ class Camera:
             return False
 
     def set_auto(self) -> None:
-        self.v4l2_set(auto_exposure=3, gain=1, backlight_compensation=0, white_balance_automatic=1)
+        """Return the camera to neutral auto exposure.
+
+        Always reset the software image controls too: previous manual/auto-tune
+        sessions used to leave brightness=-32 / contrast high behind, which made
+        every later capture dark even after auto exposure was re-enabled.
+        """
+        self.v4l2_set(brightness=0, contrast=0, saturation=64)
+        self.v4l2_set(auto_exposure=3, gain=1, white_balance_automatic=1)
+        self.v4l2_set(backlight_compensation=0)
 
     def set_manual(self, exposure: int, gain: int = 1) -> None:
         exp = max(9, min(625, int(exposure)))

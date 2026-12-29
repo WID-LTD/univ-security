@@ -324,14 +324,8 @@ class AuthServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
             if not gallery or not gallery.get("anchors"):
                 return {"ok": True, "face_found": False, "status": "not_enrolled",
                         "message": "Facial Scan is not enrolled for this account."}
-            from .light_edit import gamma_lift, relight_face
-            work = frame
-            dets = st.engine.detect(work)
-            if not dets:
-                lifted = gamma_lift(work)
-                dets = st.engine.detect(lifted)
-                if dets:
-                    work = lifted
+            from .light_edit import relight_face
+            work, dets, det_method = st.engine.detect_best(frame, thorough=True)
             det = select_primary_face(dets, work.shape[1], work.shape[0]) if dets else None
             if det is None:
                 return {"ok": True, "face_found": False, "status": "no_face",
@@ -364,6 +358,7 @@ class AuthServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
                 "face_luma": round(float(q.get("luma", 0)), 1),
                 "raw_face_luma": round(raw_luma, 1),
                 "fill": fill,
+                "detect_method": det_method,
                 "face_size": int(q.get("size", 0)),
                 "liveness_real": round(real, 4),
                 "liveness_threshold": st.policy.liveness_threshold,
@@ -396,6 +391,12 @@ class AuthServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
             if prof.get("local_edits"):
                 from .light_edit import sanitize_edits
                 clean["local_edits"] = sanitize_edits(prof.get("local_edits"))
+            if clean.get("face_luma") is None:
+                return {"ok": False, "status": "rejected",
+                        "message": "profile rejected: no face was detected (not saved to engine)"}
+            if clean["label"].startswith("auto-step"):
+                return {"ok": False, "status": "rejected",
+                        "message": "profile rejected: intermediate auto-tune step"}
             path = st.gallery.data_dir / "light_lab.json"
             data = {"profiles": []}
             try:

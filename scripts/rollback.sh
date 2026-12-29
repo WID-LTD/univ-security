@@ -20,10 +20,11 @@ systemctl disable --now univ-security 2>/dev/null || true
 
 echo "== removing managed PAM overrides =="
 rm -f /etc/pam.d/kde-smartcard
-rm -f /etc/pam.d/plasmalogin
+if [ -f /etc/pam.d/plasmalogin ] && grep -q "UNIV SECURITY" /etc/pam.d/plasmalogin; then
+  rm -f /etc/pam.d/plasmalogin
+fi
 if [ -n "${BACKUP:-}" ] && [ -d "$BACKUP" ]; then
   [ -f "$BACKUP/kde-smartcard" ] && cp -a "$BACKUP/kde-smartcard" /etc/pam.d/kde-smartcard
-  [ -f "$BACKUP/plasmalogin" ] && cp -a "$BACKUP/plasmalogin" /etc/pam.d/plasmalogin
 fi
 
 echo "== restoring user kscreenlockerrc backup if present =="

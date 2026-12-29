@@ -9,9 +9,11 @@
  *   - KDE noninteractive biometric slots ("kde-*"): PAM_AUTH_ERR on a judged
  *     failure so the slot stays armed; PAM_AUTHINFO_UNAVAIL only when the
  *     daemon/camera is unavailable (slot retired for this lock).
- *   - Password-bearing services (plasmalogin, kde, ...): always
- *     PAM_AUTHINFO_UNAVAIL on any failure so the next module (fingerprint /
- *     pam_unix) runs and pam_faillock never counts a face attempt.
+ *   - Password-bearing services (e.g. kde): always PAM_AUTHINFO_UNAVAIL on
+ *     any failure so the next module runs and pam_faillock never counts a
+ *     face attempt.  Boot login (plasmalogin) intentionally does NOT run
+ *     biometrics before pam_unix: that blocks the password conversation until
+ *     every biometric prompt times out, so typed passwords get lost.
  */
 #define _GNU_SOURCE
 #include <security/pam_modules.h>
@@ -113,10 +115,10 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, cons
         timeout_ms = (strncmp(service, "kde-", 4) == 0) ? KDE_SLOT_TIMEOUT_MS : DEFAULT_TIMEOUT_MS;
     }
 
-    /* Informational prompt so the greeter registers an active prompt, then a
-       hint message so the lock screen shows that Facial Scan is running. */
-    pam_info(pamh, "Facial Scan");
-    pam_error(pamh, "Facial Scan is scanning…");
+    /* Single non-error status message: the KDE lock screen shows this above
+       the password field (and does not play the reject/failure animation).
+       Never use pam_error for an in-progress status. */
+    pam_info(pamh, "Facial Scan is scanning…");
 
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) {

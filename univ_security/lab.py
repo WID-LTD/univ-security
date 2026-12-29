@@ -194,162 +194,118 @@ class LightLab(QMainWindow):
         outer = QHBoxLayout(root); outer.setContentsMargins(18, 14, 18, 14); outer.setSpacing(14)
 
         left = QVBoxLayout(); left.setSpacing(10)
-        hdr = QLabel("Light Lab — sunlight / glare engineering"); hdr.setObjectName("big")
+        hdr = QLabel("Light Lab"); hdr.setObjectName("big")
         left.addWidget(hdr)
-        sub = QLabel("Measure the light, tune exposure live, auto-reduce in harsh sunlight, and save timestamped scenarios. "
-                     "Saved glare profiles are stored in the engine's light-profile store automatically.")
+        sub = QLabel("Live camera preview with automatic face light-fix. If the face box is not found, drag a box around your face in the preview.")
         sub.setObjectName("muted"); sub.setWordWrap(True); left.addWidget(sub)
         self.preview = CameraView("Starting camera…")
+        self.preview.mode = "roi"
         self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.preview.setMinimumSize(640, 440)
         self.preview.setStyleSheet(f"background: #050914; border: 1px solid {BORDER}; border-radius: 12px;")
         self.preview.setCursor(Qt.CursorShape.CrossCursor)
         self.preview.on_roi = self._on_roi_changed
-        self.preview.on_points_change = self._on_points_changed
+        self.preview.on_points_change = None
         left.addWidget(self.preview, 1)
-        area_row = QHBoxLayout(); area_row.setSpacing(8)
-        area_row.addWidget(QLabel("Preview drag:"))
-        self.mode_combo = QComboBox()
-        self.mode_combo.addItem("Light point (add / move)", "point")
-        self.mode_combo.addItem("Metering area (box)", "roi")
-        self.mode_combo.currentIndexChanged.connect(self._on_mode_changed)
-        area_row.addWidget(self.mode_combo)
-        self.lbl_roi = QLabel("Click preview to add a light point; drag points to move them. Use brightness (−) to reduce glare spots and (+) to lift shadow spots.")
+
+        box_row = QHBoxLayout(); box_row.setSpacing(8)
+        self.lbl_roi = QLabel("Face box: automatic (drag on preview to mark your face if needed).")
         self.lbl_roi.setObjectName("muted"); self.lbl_roi.setWordWrap(True)
-        btn_full = QPushButton("Use full frame")
-        btn_full.clicked.connect(self._clear_roi)
-        area_row.addWidget(self.lbl_roi, 1); area_row.addWidget(btn_full)
-        left.addLayout(area_row)
+        btn_clear_box = QPushButton("Clear box")
+        btn_clear_box.clicked.connect(self._clear_roi)
+        box_row.addWidget(self.lbl_roi, 1); box_row.addWidget(btn_clear_box)
+        left.addLayout(box_row)
+
         meter = QHBoxLayout(); meter.setSpacing(10)
         self.lbl_class = QLabel("light: —"); self.lbl_class.setObjectName("pill")
-        self.lbl_face = QLabel("area/face luma: —"); self.lbl_face.setObjectName("pill")
-        self.lbl_mean = QLabel("roi mean: —"); self.lbl_mean.setObjectName("pill")
+        self.lbl_face = QLabel("face luma: —"); self.lbl_face.setObjectName("pill")
         self.lbl_clip = QLabel("clipped: —"); self.lbl_clip.setObjectName("pill")
-        self.lbl_p95 = QLabel("p95: —"); self.lbl_p95.setObjectName("pill")
-        for w in (self.lbl_class, self.lbl_face, self.lbl_mean, self.lbl_clip, self.lbl_p95):
+        for w in (self.lbl_class, self.lbl_face, self.lbl_clip):
             meter.addWidget(w)
         meter.addStretch(1)
         left.addLayout(meter)
-        self.lbl_rec = QLabel("recognition: not tested — tune the light, then click “Test Recognition Now”.")
+        self.lbl_rec = QLabel("recognition: not tested yet.")
         self.lbl_rec.setWordWrap(True)
         self.lbl_rec.setStyleSheet(f"background:{CARD2}; border:1px solid {BORDER}; border-radius:8px; padding:7px 10px; color:{MUTED}; font-weight:600;")
         left.addWidget(self.lbl_rec)
-        self.status = QLabel("Manual mode: Auto (camera controls).")
+        self.status = QLabel("Camera: automatic exposure.")
         self.status.setObjectName("muted"); self.status.setWordWrap(True)
         left.addWidget(self.status)
 
-        right_wrap = QWidget(); right_wrap.setFixedWidth(470)
+        right_wrap = QWidget(); right_wrap.setFixedWidth(430)
         scroll = QScrollArea(); scroll.setWidgetResizable(True); scroll.setFrameShape(QScrollArea.Shape.NoFrame)
         scroll.setWidget(right_wrap)
         right = QVBoxLayout(right_wrap); right.setContentsMargins(0, 0, 6, 0); right.setSpacing(8)
 
-        # manual controls
-        ctl = QGroupBox("Manual camera controls (live sliders)"); g = QGridLayout(ctl); g.setSpacing(8)
+        # ---- primary: automatic light fix --------------------------------
+        fixg = QGroupBox("Light fix"); fv = QVBoxLayout(fixg); fv.setSpacing(8)
+        self.chk_auto_fill = QCheckBox("Auto-fix light (brighten face, reduce bright background/reflection)")
+        self.chk_auto_fill.setChecked(True)
+        self.chk_auto_fill.stateChanged.connect(self._on_auto_fill_toggled)
+        fv.addWidget(self.chk_auto_fill)
+        trow = QHBoxLayout(); trow.addWidget(QLabel("Face brightness"))
+        self.sl_fill_target = QSlider(Qt.Orientation.Horizontal)
+        self.sl_fill_target.setRange(60, 160); self.sl_fill_target.setValue(105)
+        self.lbl_fill_target = QLabel("105"); self.lbl_fill_target.setFixedWidth(40)
+        self.sl_fill_target.valueChanged.connect(self._on_fill_target_changed)
+        trow.addWidget(self.sl_fill_target, 1); trow.addWidget(self.lbl_fill_target); fv.addLayout(trow)
+        brow = QHBoxLayout()
+        self.btn_fix = QPushButton("Fix Light Now"); self.btn_fix.setObjectName("primary")
+        self.btn_reset = QPushButton("Reset Camera")
+        self.btn_fix.clicked.connect(lambda: self.auto_tune(start_sun=False))
+        self.btn_reset.clicked.connect(self._set_auto)
+        self.btn_tune = self.btn_fix; self.btn_auto = self.btn_reset
+        brow.addWidget(self.btn_fix); brow.addWidget(self.btn_reset); fv.addLayout(brow)
+        hint = QLabel("Fix Light Now finds the best exposure for your face automatically, sets the profile and tests recognition. If the face is missed, drag a box around it on the preview and try again.")
+        hint.setObjectName("muted"); hint.setWordWrap(True); fv.addWidget(hint)
+        right.addWidget(fixg)
+
+        # ---- manual sliders (kept minimal) -------------------------------
+        ctl = QGroupBox("Manual camera"); g = QGridLayout(ctl); g.setSpacing(8)
         self.sp_exp = QSpinBox(); self.sp_exp.setRange(9, 625); self.sp_exp.setValue(157)
         self.sp_gain = QSpinBox(); self.sp_gain.setRange(1, 8); self.sp_gain.setValue(1)
         self.sp_bright = QSpinBox(); self.sp_bright.setRange(-64, 64); self.sp_bright.setValue(0)
         self.sp_contrast = QSpinBox(); self.sp_contrast.setRange(0, 95); self.sp_contrast.setValue(0)
         self.sp_blc = QSpinBox(); self.sp_blc.setRange(0, 3); self.sp_blc.setValue(0)
+        self.sp_lo = QSpinBox(); self.sp_lo.setRange(30, 160); self.sp_lo.setValue(85)
+        self.sp_hi = QSpinBox(); self.sp_hi.setRange(100, 225); self.sp_hi.setValue(180)
         self.sliders: dict[str, QSlider] = {}
-        rows = (("Exposure (0.1 ms)", self.sp_exp), ("Gain", self.sp_gain),
-                ("Brightness", self.sp_bright), ("Contrast", self.sp_contrast),
-                ("Backlight comp", self.sp_blc))
-        for i, (name, spin) in enumerate(rows):
+        for i, (name, key, spin) in enumerate((("Exposure (0.1 ms)", "Exposure (0.1 ms)", self.sp_exp),
+                                               ("Brightness", "Brightness", self.sp_bright))):
             slider = QSlider(Qt.Orientation.Horizontal)
             slider.setRange(spin.minimum(), spin.maximum())
             slider.setValue(spin.value())
-            slider.setMinimumWidth(170)
+            slider.setMinimumWidth(160)
             spin.setFixedWidth(72)
-            self.sliders[name] = slider
+            self.sliders[key] = slider
             g.addWidget(QLabel(name), i, 0)
             g.addWidget(spin, i, 1)
             g.addWidget(slider, i, 2)
             self._link_spin_slider(spin, slider)
         g.setColumnStretch(2, 1)
-        brow = QHBoxLayout()
-        self.btn_auto = QPushButton("Auto (camera)"); self.btn_apply = QPushButton("Apply Manual")
-        self.btn_apply.setObjectName("primary")
-        brow.addWidget(self.btn_auto); brow.addWidget(self.btn_apply)
-        g.addLayout(brow, 5, 0, 1, 3)
-        self.btn_auto.clicked.connect(self._set_auto)
-        self.btn_apply.clicked.connect(self._apply_manual)
-        hint = QLabel("Drag any slider to change exposure/brightness live — it switches the camera to manual automatically.")
-        hint.setObjectName("muted"); hint.setWordWrap(True)
-        g.addWidget(hint, 6, 0, 1, 3)
+        mhint = QLabel("Live sliders override the camera. Reset Camera returns to automatic exposure.")
+        mhint.setObjectName("muted"); mhint.setWordWrap(True)
+        g.addWidget(mhint, 2, 0, 1, 3)
         right.addWidget(ctl)
 
-        # ---- automatic virtual fill / backlit rescue -------------------
-        fillg = QGroupBox("Virtual fill light — backlit / reflection rescue"); fv = QVBoxLayout(fillg); fv.setSpacing(6)
-        self.chk_auto_fill = QCheckBox("Auto-relight my face + reduce bright background (live)")
-        self.chk_auto_fill.setChecked(True)
-        self.chk_auto_fill.stateChanged.connect(self._on_auto_fill_toggled)
-        fv.addWidget(self.chk_auto_fill)
-        finfo = QLabel("Finds your face even in dark/backlit frames, rolls off bright window or reflection light around it, and lifts the face region like a virtual flashlight pointed at you. Applied live to preview, recognition, snapshots — and automatically by the lock-screen engine.")
-        finfo.setObjectName("muted"); finfo.setWordWrap(True); fv.addWidget(finfo)
-        right.addWidget(fillg)
-
-        # ---- local light editor (many dodge/burn points) ---------------
-        local = QGroupBox("Local light editor — point brighten / reduce"); lv = QVBoxLayout(local); lv.setSpacing(7)
-        linfo = QLabel("Click the preview to drop light points. Positive strength brightens that area; negative reduces glare/reflection there. Drag a point to move it (up to 12 points). Applied live to preview and saved with the snapshot.")
-        linfo.setObjectName("muted"); linfo.setWordWrap(True); lv.addWidget(linfo)
-        self.point_list = QListWidget(); self.point_list.setMaximumHeight(96)
-        self.point_list.currentRowChanged.connect(self._select_point_from_list)
-        lv.addWidget(self.point_list)
-        srow = QHBoxLayout(); srow.addWidget(QLabel("Strength"))
-        self.sl_pt_strength = QSlider(Qt.Orientation.Horizontal)
-        self.sl_pt_strength.setRange(-100, 100); self.sl_pt_strength.setValue(35); self.sl_pt_strength.setMinimumWidth(150)
-        self.lbl_pt_strength = QLabel("+35"); self.lbl_pt_strength.setFixedWidth(48)
-        srow.addWidget(self.sl_pt_strength, 1); srow.addWidget(self.lbl_pt_strength); lv.addLayout(srow)
-        rrow = QHBoxLayout(); rrow.addWidget(QLabel("Radius"))
-        self.sl_pt_radius = QSlider(Qt.Orientation.Horizontal)
-        self.sl_pt_radius.setRange(5, 60); self.sl_pt_radius.setValue(22); self.sl_pt_radius.setMinimumWidth(150)
-        self.lbl_pt_radius = QLabel("22%"); self.lbl_pt_radius.setFixedWidth(48)
-        rrow.addWidget(self.sl_pt_radius, 1); rrow.addWidget(self.lbl_pt_radius); lv.addLayout(rrow)
-        self.sl_pt_strength.valueChanged.connect(self._on_point_slider)
-        self.sl_pt_radius.valueChanged.connect(self._on_point_slider)
-        prow = QHBoxLayout()
-        b_del = QPushButton("Remove selected point"); b_clear = QPushButton("Clear all points")
-        b_del.clicked.connect(self._remove_selected_point); b_clear.clicked.connect(self._clear_points)
-        prow.addWidget(b_del); prow.addWidget(b_clear); lv.addLayout(prow)
-        right.addWidget(local)
-
-        # auto tune
-        tune = QGroupBox("Automatic light reduction / tuning"); t = QVBoxLayout(tune); t.setSpacing(8)
-        tgt = QHBoxLayout()
-        tgt.addWidget(QLabel("Target face luma min")); self.sp_lo = QSpinBox(); self.sp_lo.setRange(30, 160); self.sp_lo.setValue(85)
-        tgt.addWidget(self.sp_lo); tgt.addWidget(QLabel("max")); self.sp_hi = QSpinBox(); self.sp_hi.setRange(100, 225); self.sp_hi.setValue(180)
-        tgt.addWidget(self.sp_hi); t.addLayout(tgt)
-        trow = QHBoxLayout()
-        self.btn_tune = QPushButton("Auto-Tune for Light"); self.btn_tune.setObjectName("primary")
-        self.btn_sun = QPushButton("Sunlight Reduce")
-        trow.addWidget(self.btn_tune); trow.addWidget(self.btn_sun); t.addLayout(trow)
-        self.btn_tune.clicked.connect(lambda: self.auto_tune(start_sun=False))
-        self.btn_sun.clicked.connect(lambda: self.auto_tune(start_sun=True))
-        tune_hint = QLabel("Tries exposures/gain/brightness step by step, records every measurement with a timestamp, "
-                           "stops when the face is in the target range with <3% clipped pixels, and saves the profile to the engine.")
-        tune_hint.setObjectName("muted"); tune_hint.setWordWrap(True); t.addWidget(tune_hint)
-        right.addWidget(tune)
-
-        # save / notes
-        snap = QGroupBox("Saved scenarios (timestamped)"); srow = QVBoxLayout(snap); srow.setSpacing(8)
+        # ---- snapshots ---------------------------------------------------
+        snap = QGroupBox("Recognition & snapshots"); srow = QVBoxLayout(snap); srow.setSpacing(8)
         nrow = QHBoxLayout()
-        nrow.addWidget(QLabel("Scenario label")); self.ed_label = QLineEdit(); self.ed_label.setPlaceholderText("e.g. sunlight window 2pm")
+        nrow.addWidget(QLabel("Label")); self.ed_label = QLineEdit(); self.ed_label.setPlaceholderText("optional, e.g. sunlight 2pm")
         nrow.addWidget(self.ed_label, 1); srow.addLayout(nrow)
         sbtns = QHBoxLayout()
         b_test = QPushButton("Test Recognition Now")
         b_test.clicked.connect(self.test_recognition)
         b_save = QPushButton("Capture & Save Snapshot"); b_save.setObjectName("primary")
         b_save.clicked.connect(lambda: self.save_snapshot("manual"))
-        b_exp = QPushButton("Export JSONL")
-        b_exp.clicked.connect(self._export)
-        sbtns.addWidget(b_test); sbtns.addWidget(b_save); sbtns.addWidget(b_exp); srow.addLayout(sbtns)
-        self.table = QTableWidget(0, 10)
-        self.table.setHorizontalHeaderLabels(["Time", "Label", "Light", "Face", "Mean", "Clip%", "Exp", "Gain", "Br", "Rec"])
+        sbtns.addWidget(b_test); sbtns.addWidget(b_save); srow.addLayout(sbtns)
+        self.table = QTableWidget(0, 6)
+        self.table.setHorizontalHeaderLabels(["Time", "Label", "Light", "Face", "Clip%", "Rec"])
         self.table.horizontalHeader().setStretchLastSection(True)
         self.table.verticalHeader().setVisible(False)
-        self.table.setMinimumHeight(180)
+        self.table.setMinimumHeight(160)
         srow.addWidget(self.table)
-        self.lbl_saved = QLabel(f"Local log: {LOCAL_LOG}")
+        self.lbl_saved = QLabel(f"Snapshots: {LOCAL_LOG_DIR / 'snapshots'}")
         self.lbl_saved.setObjectName("muted"); self.lbl_saved.setWordWrap(True); srow.addWidget(self.lbl_saved)
         right.addWidget(snap)
         right.addStretch(1)
@@ -377,8 +333,14 @@ class LightLab(QMainWindow):
     def _on_auto_fill_toggled(self, *_):
         on = bool(self.chk_auto_fill.isChecked())
         self.last_test = None
-        self.status.setText("Auto virtual fill ON — bright background is tamed and the face is lifted live." if on
-                            else "Auto virtual fill OFF — showing camera + manual local edits only.")
+        self.status.setText("Auto-fix ON — bright background is reduced and the face is brightened live." if on
+                            else "Auto-fix OFF — showing the raw camera image.")
+
+    def _on_fill_target_changed(self, value: int):
+        if hasattr(self, "lbl_fill_target"):
+            self.lbl_fill_target.setText(str(int(value)))
+        self.last_test = None
+        self.status.setText(f"Target face brightness: {int(value)}. Applied live to the auto-fix preview.")
 
     def _sample(self) -> tuple[np.ndarray | None, dict, object, float | None, dict]:
         if self.cam is None:
@@ -388,31 +350,33 @@ class LightLab(QMainWindow):
             return None, {}, None, None, {}
         raw_st = FaceEngine.luma_stats(raw)
         det_raw = None
-        lifted = False
+        det_method = "none"
         face_luma_raw = None
+        work_base = raw
         try:
             if self.engine is not None:
-                dets = self.engine.detect(raw)
-                if not dets:
-                    dets = self.engine.detect(gamma_lift(raw))
-                    lifted = bool(dets)
-                det_raw = select_primary_face(dets, raw.shape[1], raw.shape[0]) if dets else None
+                work_base, dets, det_method = self.engine.detect_best(raw, thorough=False)
+                det_raw = select_primary_face(dets, work_base.shape[1], work_base.shape[0]) if dets else None
                 if det_raw is not None:
                     q0 = self.engine.face_quality(raw, det_raw)
                     face_luma_raw = float(q0.get("luma", 0.0))
         except Exception:
             det_raw = None
-        frame = raw
+            work_base = raw
+        frame = work_base if det_raw is not None else raw
         fill_info: dict = {}
         auto_on = hasattr(self, "chk_auto_fill") and self.chk_auto_fill.isChecked()
         if auto_on:
             try:
+                target = float(self.sl_fill_target.value()) if hasattr(self, "sl_fill_target") else 105.0
+                roi = getattr(self.preview, "roi", None)
                 if det_raw is not None:
-                    frame, fill_info = relight_face(
-                        raw, (det_raw.x, det_raw.y, det_raw.w, det_raw.h),
-                        target_luma=105.0, max_gain=3.4)
-                elif is_backlit_raw(raw_st, None):
-                    frame, fill_info = relight_face(raw, None, target_luma=105.0, max_gain=3.4)
+                    bbox = (det_raw.x, det_raw.y, det_raw.w, det_raw.h)
+                elif roi:
+                    bbox = (float(roi[0]), float(roi[1]), float(roi[2] - roi[0]), float(roi[3] - roi[1]))
+                else:
+                    bbox = None  # centred fallback when the detector cannot find the face
+                frame, fill_info = relight_face(frame, bbox, target_luma=target, max_gain=3.4)
             except Exception:
                 frame = raw
                 fill_info = {}
@@ -424,17 +388,17 @@ class LightLab(QMainWindow):
         fl = None
         try:
             if self.engine is not None:
-                dets2 = self.engine.detect(frame)
-                det2 = select_primary_face(dets2, frame.shape[1], frame.shape[0]) if dets2 else None
-                if det2 is not None:
-                    det = det2
+                if det is None:
+                    dets2 = self.engine.detect(frame)
+                    if dets2:
+                        det = select_primary_face(dets2, frame.shape[1], frame.shape[0])
                 if det is not None:
                     q = self.engine.face_quality(frame, det)
                     fl = float(q.get("luma", 0.0))
         except Exception:
             pass
         info = {"raw_frame": raw, "raw_stats": raw_st, "raw_face_luma": face_luma_raw,
-                "det_raw": det_raw, "face_lifted": lifted, "fill": fill_info}
+                "det_raw": det_raw, "detect_method": det_method, "fill": fill_info}
         return frame, st, det, fl, info
 
     # ---------------- slider / region helpers ----------------
@@ -463,16 +427,20 @@ class LightLab(QMainWindow):
         try:
             if exposure is not None:
                 self.sp_exp.setValue(max(9, min(625, int(exposure))))
-                self.sliders["Exposure (0.1 ms)"].setValue(self.sp_exp.value())
+                if "Exposure (0.1 ms)" in self.sliders:
+                    self.sliders["Exposure (0.1 ms)"].setValue(self.sp_exp.value())
             if gain is not None:
                 self.sp_gain.setValue(max(1, min(8, int(gain))))
-                self.sliders["Gain"].setValue(self.sp_gain.value())
+                if "Gain" in self.sliders:
+                    self.sliders["Gain"].setValue(self.sp_gain.value())
             if brightness is not None:
                 self.sp_bright.setValue(max(-64, min(64, int(brightness))))
-                self.sliders["Brightness"].setValue(self.sp_bright.value())
+                if "Brightness" in self.sliders:
+                    self.sliders["Brightness"].setValue(self.sp_bright.value())
             if contrast is not None:
                 self.sp_contrast.setValue(max(0, min(95, int(contrast))))
-                self.sliders["Contrast"].setValue(self.sp_contrast.value())
+                if "Contrast" in self.sliders:
+                    self.sliders["Contrast"].setValue(self.sp_contrast.value())
         finally:
             self._syncing = False
 
@@ -489,81 +457,15 @@ class LightLab(QMainWindow):
     def _on_roi_changed(self, roi) -> None:
         if roi:
             x1, y1, x2, y2 = roi
-            self.lbl_roi.setText(f"Metering area: selected {x2-x1}×{y2-y1} px at ({x1},{y1}) — light readouts & Auto-Tune now use only this box.")
-        self.status.setText("Metering area updated.")
+            self.lbl_roi.setText(f"Face box: {x2-x1}×{y2-y1} px at ({x1},{y1}) — auto-fix and Fix Light Now use this box.")
+            self.last_test = None
+        self.status.setText("Face box updated — auto-fix now brightens and meters inside this box.")
 
     def _clear_roi(self) -> None:
         self.preview.roi = None
-        self.lbl_roi.setText("Metering area: full frame — drag a box on the preview to meter just that spot.")
-        self.status.setText("Metering area reset to full frame.")
-
-    # ---------------- local light points (dodge & burn) ----------------
-    def _on_mode_changed(self, *_):
-        self.preview.mode = self.mode_combo.currentData() or "point"
-        if self.preview.mode == "point":
-            self.status.setText("Preview mode: click to add light points, drag points to move them.")
-        else:
-            self.status.setText("Preview mode: drag a box to select the metering area.")
-
-    def _refresh_point_list(self) -> None:
-        self._pt_sync = True
-        try:
-            self.point_list.blockSignals(True)
-            self.point_list.clear()
-            for i, p in enumerate(self.preview.points):
-                s = int(round(p.get("strength", 0)))
-                r = int(round(p.get("radius", 0.2) * 100))
-                self.point_list.addItem(f"#{i+1}  {'+' if s >= 0 else ''}{s}  @ ({p['x']:.2f}, {p['y']:.2f})  r={r}%")
-            if 0 <= self.preview.selected < len(self.preview.points):
-                self.point_list.setCurrentRow(self.preview.selected)
-                p = self.preview.points[self.preview.selected]
-                s = int(round(p.get("strength", 0))); r = int(round(p.get("radius", 0.2) * 100))
-                self.sl_pt_strength.blockSignals(True); self.sl_pt_strength.setValue(s); self.sl_pt_strength.blockSignals(False)
-                self.sl_pt_radius.blockSignals(True); self.sl_pt_radius.setValue(max(5, min(60, r))); self.sl_pt_radius.blockSignals(False)
-                self.lbl_pt_strength.setText(f"{'+' if s >= 0 else ''}{s}")
-                self.lbl_pt_radius.setText(f"{r}%")
-            self.point_list.blockSignals(False)
-        finally:
-            self._pt_sync = False
-
-    def _on_points_changed(self) -> None:
-        self._refresh_point_list()
+        self.lbl_roi.setText("Face box: automatic (drag on preview to mark your face if needed).")
         self.last_test = None
-        n = len(self.preview.points)
-        self.status.setText(f"Local light editor: {n} point(s). Live preview shows the edited light; Test Recognition scores this edited frame.")
-
-    def _select_point_from_list(self, row: int) -> None:
-        if getattr(self, "_pt_sync", False):
-            return
-        if 0 <= row < len(self.preview.points):
-            self.preview.selected = row
-            self._refresh_point_list()
-
-    def _on_point_slider(self, *_):
-        if getattr(self, "_pt_sync", False):
-            return
-        row = self.preview.selected
-        if not (0 <= row < len(self.preview.points)):
-            return
-        p = self.preview.points[row]
-        p["strength"] = float(self.sl_pt_strength.value())
-        p["radius"] = float(self.sl_pt_radius.value()) / 100.0
-        self.lbl_pt_strength.setText(f"{'+' if p['strength'] >= 0 else ''}{int(p['strength'])}")
-        self.lbl_pt_radius.setText(f"{self.sl_pt_radius.value()}%")
-        self._refresh_point_list()
-        self.last_test = None
-
-    def _remove_selected_point(self) -> None:
-        row = self.preview.selected
-        if 0 <= row < len(self.preview.points):
-            self.preview.points.pop(row)
-            self.preview.selected = min(row, len(self.preview.points) - 1)
-            self._on_points_changed()
-
-    def _clear_points(self) -> None:
-        self.preview.points.clear()
-        self.preview.selected = -1
-        self._on_points_changed()
+        self.status.setText("Face box cleared — using automatic face detection.")
 
     def _on_tick(self) -> None:
         frame, st, det, fl, rinfo = self._sample()
@@ -612,9 +514,7 @@ class LightLab(QMainWindow):
             elif raw_fl is not None and fl is not None and abs(raw_fl - fl) > 3:
                 ftxt += f" (raw {raw_fl:.0f})"
             self.lbl_face.setText(f"face luma: {ftxt}")
-        self.lbl_mean.setText(f"{'area' if roi else 'mean'}: {st['center'] if roi else st['mean']:.0f}")
         self.lbl_clip.setText(f"clipped: {st['clipped']*100:.1f}%")
-        self.lbl_p95.setText(f"p95: {st['p95']:.0f}")
         # preview annotation
         vis = frame.copy()
         if det is not None:
@@ -625,28 +525,20 @@ class LightLab(QMainWindow):
         if roi:
             x1, y1, x2, y2 = roi
             cv2.rectangle(vis, (x1, y1), (x2, y2), (34, 211, 238), 2)
-            cv2.putText(vis, "metering area", (x1 + 4, min(vis.shape[0] - 6, y2 - 8)),
+            cv2.putText(vis, "face box", (x1 + 4, min(vis.shape[0] - 6, y2 - 8)),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.5, (34, 211, 238), 1)
-        # local light points: green = brighten (+), red = reduce (-)
         vh, vw = vis.shape[:2]
-        for idx, p in enumerate(self.preview.points):
-            cx = int(p["x"] * vw); cy = int(p["y"] * vh)
-            rr = max(8, int(p.get("radius", 0.2) * min(vh, vw)))
-            s = int(round(p.get("strength", 0)))
-            col = (80, 230, 130) if s >= 0 else (80, 80, 250)
-            thick = 3 if idx == self.preview.selected else 2
-            cv2.circle(vis, (cx, cy), rr, col, thick)
-            cv2.circle(vis, (cx, cy), 3, col, -1)
-            cv2.putText(vis, f"#{idx+1} {'+' if s >= 0 else ''}{s}", (cx + rr + 4, max(16, cy - 4)),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, col, 2)
         if fill.get("applied"):
-            parts = [f"auto fill x{fill.get('gain', 1):.2f}"]
+            parts = [f"auto-fix x{fill.get('gain', 1):.2f}"]
             if fill.get("background_tamed", 0):
                 parts.append(f"bg light -{int(round(fill['background_tamed'] * 100))}%")
             if fill.get("fallback"):
                 parts.append("centre fallback")
             cv2.putText(vis, " · ".join(parts), (12, max(20, vh - 12)),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.55, (80, 230, 130), 2)
+        elif det is None:
+            cv2.putText(vis, "No face found — centre your face / drag a box", (12, max(20, vh - 12)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.55, (60, 190, 250), 2)
         rgb = cv2.cvtColor(vis, cv2.COLOR_BGR2RGB)
         h, w = rgb.shape[:2]
         img = QImage(rgb.data, w, h, 3 * w, QImage.Format.Format_RGB888).copy()
@@ -673,8 +565,10 @@ class LightLab(QMainWindow):
         if self.cam is None:
             return
         self.cam.set_auto()
+        self._sync_controls(exposure=157, gain=1, brightness=0, contrast=0)
         self.sp_exp.setEnabled(True); self.sp_gain.setEnabled(True)
-        self.status.setText("Camera auto-exposure enabled.")
+        self.last_test = None
+        self.status.setText("Camera reset to automatic exposure with neutral brightness/contrast.")
 
     # ---------------- auto tuning ----------------
     def _send_profile(self, rec: dict) -> None:
@@ -686,25 +580,31 @@ class LightLab(QMainWindow):
     def auto_tune(self, start_sun: bool = False) -> None:
         if self.cam is None or self.engine is None:
             return
-        for b in (self.btn_tune, self.btn_sun, self.btn_apply, self.btn_auto):
+        buttons = [b for b in (getattr(self, "btn_fix", None), getattr(self, "btn_reset", None)) if b is not None]
+        for b in buttons:
             b.setEnabled(False)
-        self.status.setText("Auto-tuning…")
+        self.status.setText("Fixing light for your face…")
         QApplication.processEvents()
         self.last_test = None
         best = None
+        best_has_face = False
         try:
+            # Start from a clean automatic exposure (never inherit old manual settings).
+            self.cam.set_auto()
+            self._sync_controls(exposure=157, gain=1, brightness=0, contrast=0)
+            QApplication.processEvents(); time.sleep(0.25)
+            self.cam.grab(3)
             lo, hi = self.sp_lo.value(), self.sp_hi.value()
-            # Quick look at the scene so backlit scenes are not exposed down like glare.
+            # Quick look at the scene so backlit/dark scenes are exposed for the face.
             fr0, st0, det0, fl0, info0 = self._sample()
             raw_st0 = info0.get("raw_stats") or st0
             backlit0 = is_backlit_raw(raw_st0, info0.get("raw_face_luma"))
-            if start_sun and not backlit0:
-                exp, gain, br, ct = 9, 1, -32, 0
-            elif start_sun or backlit0:
+            if backlit0:
                 exp, gain, br, ct = 90, 2, 0, 0
+            elif raw_st0.get("mean", 255.0) < 65.0 or raw_st0.get("p95", 255.0) < 80.0:
+                exp, gain, br, ct = 220, 6, 0, 0
             else:
-                exp = self.sp_exp.value() if self.sp_exp.isEnabled() else 157
-                gain, br, ct = 1, 0, 0
+                exp, gain, br, ct = 157, 2, 0, 0
             history = []
             for step in range(1, 13):
                 self._apply_manual(exposure=exp, gain=gain, brightness=br, contrast=ct)
@@ -728,6 +628,8 @@ class LightLab(QMainWindow):
                 raw_st = dict(raw_stats_list[-1])
                 raw_face = float(np.median(raw_face_list)) if raw_face_list else None
                 edit_face = float(np.median(edit_face_list)) if edit_face_list else None
+                has_face = bool(raw_face_list or edit_face_list) or any(
+                    i.get("det_raw") is not None for i in infos)
                 use_roi = self.preview.roi is not None and last_frame is not None
                 roi_luma = None
                 st_step = dict(raw_st)
@@ -751,7 +653,7 @@ class LightLab(QMainWindow):
                 rec["raw_face_luma"] = None if raw_face is None else round(raw_face, 1)
                 self._append_record(rec, send=False)
                 history.append(rec)
-                # Meter the RAW capture (before virtual fill) so we capture real photons.
+                # Meter the RAW capture (before auto-fix) so we capture real photons.
                 if use_roi and roi_luma is not None:
                     meter = roi_luma
                 elif raw_face is not None:
@@ -782,22 +684,36 @@ class LightLab(QMainWindow):
                     else:
                         break
                 else:
-                    best = rec
                     self._apply_manual(exposure=exp, gain=gain, brightness=br, contrast=ct)
-                    self._send_profile(rec)
-                    tag = "backlit rescue" if backlit else cls
-                    self.status.setText(f"Auto-tune converged at step {step} ({tag}): exposure={exp} gain={gain} "
-                                        f"brightness={br} contrast={ct} — best profile sent to engine.")
+                    if has_face:
+                        best = rec
+                        best_has_face = has_face
+                        send_rec = dict(rec)
+                        if send_rec["label"].startswith("auto-step"):
+                            send_rec["label"] = "auto-fixed"
+                        self._send_profile(send_rec)
+                        tag = "backlit" if backlit else cls
+                        self.status.setText(f"Light fixed at step {step} ({tag}): exposure={exp} gain={gain} "
+                                            f"brightness={br} contrast={ct}. Profile saved.")
+                    else:
+                        self.status.setText("Face not detected yet — centre your face, move closer, or drag a box around your face on the preview and press Fix Light Now again.")
                     break
             if best is None and history:
                 last = history[-1]
-                best = last
                 self._apply_manual(exposure=last["exposure"], gain=last["gain"],
                                    brightness=last["brightness"], contrast=last["contrast"])
-                self._send_profile(last)
-                self.status.setText("Auto-tune finished at sensor limits — last settings applied and sent as profile.")
+                if last.get("face_luma") is not None:
+                    best = last
+                    best_has_face = True
+                    send_rec = dict(last)
+                    if send_rec["label"].startswith("auto-step"):
+                        send_rec["label"] = "auto-fixed"
+                    self._send_profile(send_rec)
+                    self.status.setText("Light fixed at sensor limits — settings applied and profile saved.")
+                else:
+                    self.status.setText("Face not detected — centre your face, move closer, or drag a box around your face on the preview and press Fix Light Now again.")
         finally:
-            for b in (self.btn_tune, self.btn_sun, self.btn_apply, self.btn_auto):
+            for b in buttons:
                 b.setEnabled(True)
             self.sp_exp.setEnabled(False); self.sp_gain.setEnabled(False)
         # Immediately score the tuned settings against the enrolled face.
@@ -840,7 +756,7 @@ class LightLab(QMainWindow):
             self.lbl_rec.setStyleSheet(f"background:{CARD2}; border:1px solid {col}; border-radius:8px; padding:7px 10px; color:{col}; font-weight:700;")
         else:
             msg = res.get("message") or "No usable face detected"
-            self.lbl_rec.setText(f"recognition: NO FACE — {msg}  (lower exposure if washed out, raise it if too dark, centre & move to arm's length)")
+            self.lbl_rec.setText(f"recognition: NO FACE — {msg}  Centre your face, move to arm's length, or drag a box around your face and try again.")
             self.lbl_rec.setStyleSheet(f"background:{CARD2}; border:1px solid {AMBER}; border-radius:8px; padding:7px 10px; color:{AMBER}; font-weight:700;")
 
     def _make_record(self, label: str, st: dict | None = None, face_luma: float | None = None,
@@ -911,8 +827,7 @@ class LightLab(QMainWindow):
             rec_txt = f"✗ {rc.get('score')}"
         vals = [rec["timestamp"][11:19], rec["label"][:18], rec["light_class"],
                 "—" if rec["face_luma"] is None else f"{rec['face_luma']:.0f}",
-                f"{rec['mean']:.0f}", f"{rec['clipped']*100:.1f}",
-                str(rec["exposure"]), str(rec["gain"]), str(rec["brightness"]), rec_txt]
+                f"{rec['clipped']*100:.1f}", rec_txt]
         for c, v in enumerate(vals):
             self.table.setItem(row, c, QTableWidgetItem(v))
         self.table.scrollToBottom()
@@ -959,6 +874,10 @@ class LightLab(QMainWindow):
     def closeEvent(self, event) -> None:
         self.timer.stop()
         if self.cam is not None:
+            try:
+                self.cam.set_auto()
+            except Exception:
+                pass
             try:
                 self.cam.close()
             except Exception:

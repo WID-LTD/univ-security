@@ -10,7 +10,7 @@ import numpy as np
 from .capture import capture_frames, enroll_capture
 from .config import Policy
 from .gallery import Gallery, GalleryError
-from .light_edit import gamma_lift, relight_face
+from .light_edit import relight_face
 from .platforms import Camera, get_illumination
 from .vision import FaceEngine, cosine, geometry_distance, landmark_geometry, select_primary_face
 
@@ -223,20 +223,10 @@ class AuthEngine:
                                 best_fail = "timeout"
                             break
                         t_inf = time.monotonic()
-                        work_frame = frame
                         try:
-                            dets = self.engine.detect(work_frame)
+                            work_frame, dets, _det_method = self.engine.detect_best(frame, thorough=True)
                         except Exception:
                             continue
-                        # Dark / backlit frames: gamma-lift shadows once to locate the face.
-                        if not dets:
-                            try:
-                                bright = gamma_lift(work_frame)
-                                dets = self.engine.detect(bright)
-                                if dets:
-                                    work_frame = bright
-                            except Exception:
-                                dets = []
                         if not dets:
                             continue
                         det = select_primary_face(dets, work_frame.shape[1], work_frame.shape[0])

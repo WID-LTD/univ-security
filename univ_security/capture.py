@@ -35,9 +35,21 @@ def _load_profiles(profiles_path, user: str | None) -> list[dict]:
         own = [p for p in profs if p.get("user") == user]
         if own:
             profs = own
-    profs = sorted((p for p in profs if isinstance(p, dict) and p.get("exposure")),
-                   key=lambda p: p.get("epoch") or 0.0, reverse=True)
-    return profs
+    # Only trust profiles that were captured with a real detected face (old
+    # auto-tune steps with face_luma=None poisoned the engine with black frames).
+    good = []
+    for p in profs:
+        if not isinstance(p, dict) or not p.get("exposure"):
+            continue
+        if p.get("face_luma") is None:
+            continue
+        if str(p.get("label", "")).startswith("auto-step"):
+            continue
+        if int(p.get("exposure") or 0) < 9 or int(p.get("gain") or 1) < 1:
+            continue
+        good.append(p)
+    good.sort(key=lambda p: p.get("epoch") or 0.0, reverse=True)
+    return good
 
 
 def capture_frames(cam: Camera, illum, deadline: float, user: str | None = None,
@@ -197,6 +209,11 @@ def capture_frames(cam: Camera, illum, deadline: float, user: str | None = None,
             res.frames = frames
     finally:
         res.capture_ms = (time.monotonic() - t0) * 1000.0
+        try:
+            # Never leave the webcam stuck in a manual/low-brightness state.
+            cam.set_auto()
+        except Exception:
+            pass
     return res
 
 

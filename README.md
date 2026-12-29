@@ -23,7 +23,7 @@ Everything runs locally. No network, no cloud, no photos stored — only embeddi
 | Active illumination | ✅ backlight save → max only during dark capture → restore in `finally` + watchdog |
 | Multi-exposure capture | ✅ probe → normal / glare bracket (min exposure, gain 1) / dark mode |
 | Drift-bounded memory | ✅ immutable anchors + capped adaptive slots (time, novelty, confidence, anchor-drift gates) |
-| Daemon / PAM | ✅ `univ-security.service`, `pam_lumenid.so`, KDE `kde-smartcard` biometric slot + `plasmalogin` login stack |
+| Daemon / PAM | ✅ `univ-security.service`, `pam_lumenid.so`, KDE lock-screen `kde-smartcard` face slot; boot `plasmalogin` stays vendor password-only |
 | Management app | ✅ PySide6/PyQt6 "UNIV SECURITY — Biometric Login" with live camera preview, face-mesh scan overlay, animated fingerprint + progress |
 | System Settings entry | ✅ external module desktop file |
 | Plasma 6.8 animation themes | 🎨 QML design assets in `themes/` (3D point-cloud face mesh + animated fingerprint); integration after Plasma 6.8 upgrade |
@@ -38,11 +38,11 @@ selectable **Face / Fingerprint / Password** row and the QML animation themes; P
 ## How it works
 
 ```
-KDE lock screen (Plasma 6.7.5)                     Plasma login manager (plasmalogin)
-  kde (password)  kde-fingerprint (Print Scan)       auth stack:
-  kde-smartcard (Facial Scan, automatic)             pam_lumenid.so (sufficient)
-        │                                            pam_fprintd.so (sufficient, timeout=8)
-        └────────────── PAM ────────────────────────────────┘
+KDE lock screen (Plasma 6.7.5)              Boot login (plasmalogin)
+  kde (password)  kde-fingerprint (Print)     /usr/lib/pam.d/plasmalogin
+  kde-smartcard (Facial Scan, automatic)      vendor password-only stack
+        │                                     (no biometrics before pam_unix)
+        └────────────── PAM ────────────────────────────┘
                          │
               pam_lumenid.so / pam_fprintd.so
                          │ Unix socket (/run/univ-security/daemon.sock)
@@ -101,10 +101,14 @@ launched from the Settings page.
   - `kde-fingerprint` — stock `pam_fprintd.so` (Print Scan).
   - `kde-smartcard` — overridden at `/etc/pam.d/kde-smartcard` to run `pam_lumenid.so` (Facial Scan) with
     `pam_nologin`/`pam_faillock preauth` gates. Password stack `/etc/pam.d/kde` is untouched.
-- **Login screen (`plasmalogin`):** `/etc/pam.d/plasmalogin` override tries Facial Scan and Print Scan as
-  `sufficient` modules before `pam_unix.so`; password is always the fallback; biometric failures return
-  `PAM_AUTHINFO_UNAVAIL` and are never counted by `pam_faillock`. On `plasmalogin` 6.7.5/6.8.4 biometrics
-  are submit-triggered (press Enter with an empty password field) until upstream parallel biometric support lands.
+- **Boot login (`plasmalogin`):** vendor password-only stack (`/usr/lib/pam.d/plasmalogin`). Do **not**
+  put `pam_lumenid.so`/`pam_fprintd.so` before `pam_unix.so` here: PAM runs modules sequentially, so the
+  password prompt is blocked while face/fingerprint wait and time out, making typed passwords disappear and
+  login look like it fails by itself. Lock-screen biometrics start again after login. Parallel selectable
+  Face/Fingerprint login arrives with Plasma 6.8 native biometric support.
+- **Lock-screen status:** `pam_lumenid.so` sends a single `pam_info("Facial Scan is scanning…")` status (not
+  `pam_error`) so the lock screen shows it above the password field without the reject animation; the bundled
+  installer also relabels the lock-screen smartcard hint to `(or use Facial Scan)`.
 - **Plasma 6.8+:** set `[Authenticators] Face=true Fingerprint=true` in `~/.config/kscreenlockerrc`; create
   `/etc/pam.d/kde-face` with the same managed block as `packaging/pam/kde-smartcard`.
 - **Rollback:** `scripts/rollback.sh` restores PAM backups and removes overrides; tested before setup.

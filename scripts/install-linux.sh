@@ -31,9 +31,15 @@ gcc -O2 -Wall -Wextra -fPIC -shared -o "$ROOT/build/pam_lumenid.so" "$ROOT/tools
 gcc -O2 -Wall -Wextra -o "$ROOT/build/pam_harness" "$ROOT/tools/pam_harness.c" -lpam
 install -m 0644 "$ROOT/build/pam_lumenid.so" /usr/lib/security/pam_lumenid.so
 
-echo "== 3. Install PAM overrides (vendor files in /usr/lib/pam.d stay untouched) =="
+echo "== 3. Install PAM override for lock-screen Facial Scan only =="
 install -m 0644 "$ROOT/packaging/pam/kde-smartcard" /etc/pam.d/kde-smartcard
-install -m 0644 "$ROOT/packaging/pam/plasmalogin" /etc/pam.d/plasmalogin
+# Boot login (plasmalogin) deliberately keeps the vendor password-only stack:
+# running face/fingerprint PAM modules before pam_unix blocks password input until
+# every biometric prompt times out, making login appear to "fail by itself".
+if [ -f /etc/pam.d/plasmalogin ] && grep -q "UNIV SECURITY" /etc/pam.d/plasmalogin; then
+  cp -a /etc/pam.d/plasmalogin "$BK/plasmalogin.univ-security-override" 2>/dev/null || true
+  rm -f /etc/pam.d/plasmalogin
+fi
 
 echo "== 4. Install and start daemon =="
 sed "s#/home/wizzyboypondec/projects/univ-security#$ROOT#g" \
@@ -51,9 +57,14 @@ cmake --build "$ROOT/kcm/build" -j"$(nproc)" >/dev/null
 install -m 0755 "$ROOT/kcm/build/kcm_univsecurity.so" \
   /usr/lib/qt6/plugins/plasma/kcms/systemsettings/kcm_univsecurity.so
 
-echo "== 6. KDE config: show fingerprint option on lock screen =="
+echo "== 6. KDE config: fingerprint + Facial Scan lock-screen label =="
 if id "$TARGET_USER" >/dev/null 2>&1 && command -v kwriteconfig6 >/dev/null; then
   sudo -u "$TARGET_USER" kwriteconfig6 --file kscreenlockerrc --group Authenticators --key Fingerprint true || true
+fi
+LOCK_QML=/usr/share/plasma/shells/org.kde.plasma.desktop/contents/lockscreen/MainBlock.qml
+if [ -f "$LOCK_QML" ] && grep -q "(or scan your smartcard)" "$LOCK_QML"; then
+  cp -a "$LOCK_QML" "$BK/MainBlock.qml.orig"
+  sed -i 's/(or scan your smartcard)/(or use Facial Scan)/' "$LOCK_QML"
 fi
 
 echo "== 7. Print Scan dependencies (manual/AUR) =="
