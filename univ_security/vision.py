@@ -65,6 +65,14 @@ class FaceEngine:
         self.pad = ort.InferenceSession(str(liveness), sess_options=self._so, providers=providers)
         self._arc_input = self.arc.get_inputs()[0].name
         self._pad_input = self.pad.get_inputs()[0].name
+        self.mesh_engine = None
+        mesh_path = self.models_dir / "face_mesh.onnx"
+        if mesh_path.exists():
+            try:
+                from .mesh import FaceMeshEngine
+                self.mesh_engine = FaceMeshEngine(mesh_path, session_options=self._so)
+            except Exception:
+                self.mesh_engine = None
         self._warm()
 
     def _warm(self) -> None:
@@ -159,6 +167,70 @@ class FaceEngine:
         n = float(np.linalg.norm(out))
         return out / max(n, 1e-9)
 
+    def embedding_views(self, frame_bgr: np.ndarray, det: Detection,
+                        relight: bool = True, target_luma: float = 108.0):
+        """Embedding variants for poor/coloured lighting, shared by every caller.
+
+        Returns ``(views, fill_info, quality, color_info)`` where views is a list
+        of ``(tag, aligned_bgr, embedding)``. The raw view is always kept; when
+        the face is dim/backlit a relit view is added; when there is a strong
+        colour cast a grey-world corrected view is added. Matching takes the
+        best score across the enrolled anchors and these query views.
+        """
+        from .light_edit import normalize_color_cast, relight_face
+
+        q = self.face_quality(frame_bgr, det)
+        raw = self.align(frame_bgr, det.landmarks)
+        views: list[tuple[str, np.ndarray, np.ndarray]] = [("raw", raw, self.embed(raw))]
+        work = frame_bgr
+        fill: dict = {}
+        if relight and float(q.get("luma", 0.0)) < 125.0:
+            try:
+                work, fill = relight_face(work, (det.x, det.y, det.w, det.h),
+                                          target_luma=target_luma, max_gain=3.2)
+            except Exception:
+                work, fill = frame_bgr, {}
+        base = raw if work is frame_bgr else self.align(work, det.landmarks)
+        if work is not frame_bgr and fill.get("applied"):
+            views.append(("relit", base, self.embed(base)))
+        norm, cinfo = normalize_color_cast(base, strength=0.88)
+        if cinfo.get("applied"):
+            views.append(("color_norm", norm, self.embed(norm)))
+        return views, fill, q, cinfo
+
+    def face_mesh(self, frame_bgr: np.ndarray, det: Detection):
+        """Return (full_frame_points, canonical_points, score) or None."""
+        if getattr(self, "mesh_engine", None) is None or det is None:
+            return None
+        try:
+            return self.mesh_engine.extract(frame_bgr, det)
+        except Exception:
+            return None
+
+    def face_texture(self, aligned_bgr: np.ndarray) -> list[float]:
+        """Compact dense texture descriptor covering the whole aligned face.
+
+        Numeric only (no pixels/images are stored): a 16x16 CLAHE-normalised
+        luminance grid (all face regions) plus 4x4 chroma grids. Stored inside
+        the encrypted mesh packet alongside the 468x3 canonical mesh.
+        """
+        from .light_edit import normalize_color_cast
+        if aligned_bgr is None or aligned_bgr.size == 0:
+            return []
+        norm, _ = normalize_color_cast(aligned_bgr, strength=0.9)
+        lab = cv2.cvtColor(norm, cv2.COLOR_BGR2LAB)
+        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+        lum = clahe.apply(lab[:, :, 0])
+        grid = cv2.resize(lum, (16, 16), interpolation=cv2.INTER_AREA).astype(np.float32).reshape(-1)
+        grid = (grid - float(grid.mean())) / max(float(grid.std()), 1e-4)
+        parts = [np.clip(grid, -4.0, 4.0)]
+        for c in (1, 2):
+            ch = cv2.resize(lab[:, :, c].astype(np.float32), (4, 4), interpolation=cv2.INTER_AREA).reshape(-1)
+            ch = (ch - 128.0) / 64.0
+            parts.append(np.clip(ch, -4.0, 4.0))
+        vec = np.concatenate(parts).astype(np.float32)
+        return [round(float(x), 4) for x in vec]
+
     # -- passive liveness (MiniFASNet) ------------------------------------
     def liveness_probs(self, frame_bgr: np.ndarray, bbox: tuple[float, float, float, float]) -> np.ndarray:
         x, y, w, h = bbox
@@ -220,6 +292,18 @@ class FaceEngine:
             g = 255.0 * np.clip((img / 255.0) * gain, 0, 1)
             g = np.clip((g - 128) * 0.75 + 140, 0, 255)
             out.append((tag, g.astype(np.uint8)))
+
+        # coloured-light casts (screen / LED lighting); BGR channel multipliers
+        for tag, mult, gamma in (
+            ("sim_cast_red", (0.52, 0.58, 1.42), 1.05),
+            ("sim_cast_green", (0.58, 1.38, 0.62), 1.05),
+            ("sim_cast_blue", (1.45, 0.72, 0.56), 1.05),
+            ("sim_cast_warm", (0.70, 0.92, 1.28), 0.95),
+            ("sim_cast_cool", (1.28, 0.96, 0.76), 1.0),
+        ):
+            cast = img * np.asarray(mult, dtype=np.float32)[None, None, :]
+            cast = 255.0 * np.power(np.clip(cast / 255.0, 0, 1), gamma)
+            out.append((tag, noisy(cast, 2.2)))
 
         # synthetic glasses: frames + lens reflections
         gl = aligned_bgr.copy()

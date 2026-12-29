@@ -107,18 +107,30 @@ class AuthEngine:
             best_aligned = None
             real_embs: list[np.ndarray] = []
             geom_best = None
+            meshes: list[np.ndarray] = []
+            textures: list[list[float]] = []
+            color_casts: list[float] = []
             for sharp, fr, det in chosen:
-                aligned = self.engine.align(fr, det.landmarks)
-                emb = self.engine.embed(aligned)
                 geom = landmark_geometry(det.landmarks)
                 if geom_best is None:
                     geom_best = geom
-                real_embs.append(emb)
-                if best_aligned is None:
-                    best_aligned = aligned
-                records.append({"embedding": emb.tolist(), "condition": condition,
-                                "source": "enroll_real",
-                                "geometry": geom.tolist()})
+                views, _fill, _q, cinfo = self.engine.embedding_views(fr, det)
+                if cinfo.get("cast") is not None:
+                    color_casts.append(float(cinfo.get("cast", 1.0)))
+                for tag, aligned, emb in views:
+                    if tag == "raw" and best_aligned is None:
+                        best_aligned = aligned
+                    real_embs.append(emb)
+                    cond = condition if tag == "raw" else f"{condition}+{tag}"
+                    records.append({"embedding": emb.tolist(), "condition": cond[:32],
+                                    "source": "enroll_real", "geometry": geom.tolist()})
+                mesh = self.engine.face_mesh(fr, det)
+                if mesh is not None:
+                    meshes.append(mesh[1])
+                    try:
+                        textures.append(self.engine.face_texture(self.engine.align(fr, det.landmarks)))
+                    except Exception:
+                        textures.append([])
             sim_count = 0
             if simulate and best_aligned is not None:
                 for tag, var in self.engine.simulate_variants(best_aligned):
@@ -132,12 +144,25 @@ class AuthEngine:
                 g = self.gallery.enroll(user, records, append=append, condition=condition)
             except GalleryError as exc:
                 return self._result(user, False, "enroll_failed", detail=str(exc))
+            try:
+                if meshes:
+                    self.gallery.attach_mesh_packet(user, meshes, textures=textures, append=append)
+                    g = self.gallery.load(user) or g
+                elif not append:
+                    self.gallery.clear_mesh_packet(user)
+            except Exception:
+                pass
             self._clear_failures(user)
+            mesh_count = len(meshes)
             return self._result(
                 user, True, "enrolled",
-                message=f"Facial Scan enrolled ({len(real_embs)} real + {sim_count} simulated templates).",
+                message=(f"Facial Scan enrolled ({len(real_embs)} real lighting views + {sim_count} "
+                         f"simulated templates, {mesh_count} live 3D meshes)."),
                 real=len(real_embs), simulated=sim_count,
                 anchors=len(g["anchors"]), adaptive=len(g.get("adaptive", [])),
+                meshes=mesh_count,
+                live_mesh=bool(mesh_count),
+                geometry=bool(geom_best is not None),
                 duration_ms=round((time.monotonic() - t0) * 1000, 1),
                 condition=condition,
             )
@@ -156,6 +181,13 @@ class AuthEngine:
         deadline = t0 + max_s
 
         with self._lock:
+            from .config import EMERGENCY_RUN_MARKER, RUN_DIR
+            if (EMERGENCY_RUN_MARKER.exists() or (RUN_DIR / "disabled").exists()
+                    or (self.gallery.data_dir / "EMERGENCY_OFF").exists()):
+                self.gallery.audit({"event": "authenticate", "user": user, "service": service,
+                                    "ok": False, "status": "disabled"})
+                return self._result(user, False, "disabled",
+                                    message="Facial Scan is disabled by the emergency switch. Enter your password.")
             now = time.monotonic()
             pause = self._rate_limited(user, now)
             if pause is not None:
@@ -172,6 +204,14 @@ class AuthEngine:
             if user_policy.get("face_enabled") is False:
                 return self._result(user, False, "disabled")
 
+            # Encrypted dense-mesh packet (optional until re-enrolled). Loaded once
+            # per attempt; when present it acts as a secondary 3D shape guard.
+            try:
+                mesh_packet = self.gallery.load_mesh_packet(user)
+            except Exception:
+                mesh_packet = None
+            mesh_enrolled = bool(mesh_packet)
+
             timings: dict = {"cycles": 0, "frames": 0, "capture_ms": 0.0, "infer_ms": 0.0}
             best_fail = "no_face"
             liveness_blocked = False
@@ -180,6 +220,7 @@ class AuthEngine:
             saw_face = False
             saw_noisy_dark = False
             geometry_blocked = False
+            mesh_blocked = False
             mode = "normal"
             infer_ms = 0.0
 
@@ -257,10 +298,11 @@ class AuthEngine:
                             except Exception:
                                 pass
                         try:
-                            aligned = self.engine.align(work_frame, det.landmarks)
-                            emb = self.engine.embed(aligned)
+                            views, _fill2, _q2, cinfo = self.engine.embedding_views(
+                                work_frame, det, relight=False)
                             probs = self.engine.liveness_probs(work_frame, (det.x, det.y, det.w, det.h))
                             geom = landmark_geometry(det.landmarks)
+                            live_mesh = self.engine.face_mesh(work_frame, det) if mesh_enrolled else None
                         except Exception:
                             continue
                         infer_ms += (time.monotonic() - t_inf) * 1000.0
@@ -270,7 +312,22 @@ class AuthEngine:
                             # Eye/nose/mouth layout does not match the enrolled person.
                             geometry_blocked = True
                             continue
-                        m = self.gallery.match(gallery, emb)
+                        mesh_dist = None
+                        if mesh_enrolled and live_mesh is not None:
+                            from .mesh import best_mesh_distance
+                            mesh_dist = best_mesh_distance(mesh_packet, live_mesh[1])
+                            if mesh_dist is not None and mesh_dist > self.policy.mesh_max_dist:
+                                mesh_blocked = True
+                                continue
+                        # Try raw / relit / colour-normalised embeddings and keep the best.
+                        best_view = None
+                        for tag, _aligned, emb_v in views:
+                            m_v = self.gallery.match(gallery, emb_v)
+                            if best_view is None or m_v["sim"] > best_view[0]["sim"]:
+                                best_view = (m_v, emb_v, tag)
+                        if best_view is None:
+                            continue
+                        m, emb, view_tag = best_view
                         if m["sim"] > max_sim:
                             max_sim = m["sim"]
                             best_meta = {
@@ -279,7 +336,11 @@ class AuthEngine:
                                 "adaptive_max": round(m["adaptive_max"], 4),
                                 "best_source": m.get("source"),
                                 "best_condition": m.get("condition"),
+                                "best_view": view_tag,
+                                "color_cast": cinfo.get("cast"),
                                 "geometry_dist": None if geom_dist is None else round(geom_dist, 4),
+                                "mesh_dist": None if mesh_dist is None else round(float(mesh_dist), 4),
+                                "mesh_enrolled": mesh_enrolled,
                                 "virtual_fill": relit,
                                 "fill_info": fill_info,
                                 "liveness": {"print": round(float(probs[0]), 4),
@@ -312,11 +373,16 @@ class AuthEngine:
                                               "real": round(real, 4),
                                               "replay": round(float(probs[2]), 4)},
                                     adaptive=adapt_reason, timings_ms=timings,
+                                    best_view=view_tag, color_cast=cinfo.get("cast"),
+                                    mesh_dist=None if mesh_dist is None else round(float(mesh_dist), 4),
+                                    mesh_enrolled=mesh_enrolled,
                                 )
                                 self.gallery.audit({"event": "authenticate", "user": user,
                                                     "service": service, "ok": True, "status": "verified",
                                                     "mode": mode, "score": out["score"],
                                                     "real": out["liveness"]["real"],
+                                                    "best_view": view_tag,
+                                                    "mesh_dist": out.get("mesh_dist"),
                                                     "adaptive": adapt_reason, "timings_ms": timings})
                                 return out
                             else:
@@ -337,11 +403,11 @@ class AuthEngine:
 
             timings["infer_ms"] = round(infer_ms, 1)
             timings["total_ms"] = round((time.monotonic() - t0) * 1000.0, 1)
-            if not saw_face and not geometry_blocked:
+            if not saw_face and not geometry_blocked and not mesh_blocked:
                 status = "too_dark" if (saw_noisy_dark or mode == "dark") else "no_face"
             elif liveness_blocked:
                 status = "liveness_failed"
-            elif saw_face or geometry_blocked:
+            elif saw_face or geometry_blocked or mesh_blocked:
                 status = "not_recognized"
             else:
                 status = "no_face"

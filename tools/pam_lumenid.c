@@ -115,6 +115,15 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, cons
         timeout_ms = (strncmp(service, "kde-", 4) == 0) ? KDE_SLOT_TIMEOUT_MS : DEFAULT_TIMEOUT_MS;
     }
 
+    /* Emergency kill switch: return unavailable silently so biometrics vanish
+       and the password prompt proceeds normally. No password/PAM stack change. */
+    if (access("/run/univ-security.disabled", F_OK) == 0 ||
+        access("/run/univ-security/disabled", F_OK) == 0 ||
+        access("/var/lib/univ-security/EMERGENCY_OFF", F_OK) == 0) {
+        pam_syslog(pamh, LOG_INFO, "pam_lumenid: emergency-off marker present; skipping biometrics");
+        return PAM_AUTHINFO_UNAVAIL;
+    }
+
     /* Single non-error status message: the KDE lock screen shows this above
        the password field (and does not play the reject/failure animation).
        Never use pam_error for an in-progress status. */

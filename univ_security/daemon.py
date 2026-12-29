@@ -16,7 +16,7 @@ from pathlib import Path
 
 from . import __version__
 from .auth import AuthEngine
-from .config import MODELS_DIR, SOCKET_PATH, Policy, RUN_DIR
+from .config import EMERGENCY_RUN_MARKER, MODELS_DIR, SOCKET_PATH, Policy, RUN_DIR
 from .gallery import Gallery
 from .platforms import find_camera, get_illumination
 from .vision import FaceEngine
@@ -128,9 +128,11 @@ class AuthServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         uid = int(req.get("_peer_uid", -1))
         peer = req.get("_peer_name", "unknown")
         st = self.state
+        disabled = (EMERGENCY_RUN_MARKER.exists() or (RUN_DIR / "disabled").exists()
+                    or (st.gallery.data_dir / "EMERGENCY_OFF").exists())
         if cmd == "ping":
             return {"ok": True, "status": "pong", "version": __version__, "pid": os.getpid(),
-                    "uptime_s": round(time.time() - st.started, 1)}
+                    "uptime_s": round(time.time() - st.started, 1), "disabled": bool(disabled)}
         if cmd == "status":
             return {
                 "ok": True, "version": __version__,
@@ -141,8 +143,14 @@ class AuthServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
                 "users": st.gallery.list_users(),
                 "match_threshold": st.policy.match_threshold,
                 "liveness_threshold": st.policy.liveness_threshold,
+                "mesh_model": bool(getattr(st.engine, "mesh_engine", None) is not None),
+                "mesh_max_dist": st.policy.mesh_max_dist,
+                "emergency_disabled": bool(disabled),
                 "uptime_s": round(time.time() - st.started, 1),
             }
+        if disabled and cmd not in ("stop", "status", "ping", "list"):
+            return {"ok": False, "status": "disabled",
+                    "message": "Facial Scan is disabled by the emergency switch. Enter your password."}
         if cmd == "list":
             return {"ok": True, "users": st.gallery.list_users()}
         if cmd == "user_status":
@@ -159,11 +167,18 @@ class AuthServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
                         "conditions": {}, "max_adaptive": st.policy.max_adaptive_slots,
                         "adaptive_interval_h": st.policy.adaptive_interval_hours,
                         "match_threshold": st.policy.match_threshold,
-                        "liveness_threshold": st.policy.liveness_threshold}
+                        "liveness_threshold": st.policy.liveness_threshold,
+                        "geometry_anchors": 0, "geometry_guard": False,
+                        "mesh": {"present": False, "count": 0},
+                        "mesh_max_dist": st.policy.mesh_max_dist}
             conds: dict[str, int] = {}
+            geom_n = 0
             for a in g.get("anchors", []):
                 c = str(a.get("condition", "plain"))
                 conds[c] = conds.get(c, 0) + 1
+                gv = a.get("geometry")
+                if isinstance(gv, list) and len(gv) == 8:
+                    geom_n += 1
             return {"ok": True, "enrolled": bool(g.get("anchors")), "user": user,
                     "anchors": len(g.get("anchors", [])),
                     "adaptive": len(g.get("adaptive", [])),
@@ -172,7 +187,11 @@ class AuthServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
                     "max_adaptive": st.policy.max_adaptive_slots,
                     "adaptive_interval_h": st.policy.adaptive_interval_hours,
                     "match_threshold": st.policy.match_threshold,
-                    "liveness_threshold": st.policy.liveness_threshold}
+                    "liveness_threshold": st.policy.liveness_threshold,
+                    "geometry_anchors": geom_n,
+                    "geometry_guard": geom_n > 0,
+                    "mesh": st.gallery.mesh_metadata(user),
+                    "mesh_max_dist": st.policy.mesh_max_dist}
         if cmd in ("authenticate", "verify"):
             user = str(req.get("user", ""))
             if not user:
@@ -217,6 +236,8 @@ class AuthServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
             if not isinstance(records, list) or not records or len(records) > 40:
                 return {"ok": False, "status": "bad_request", "message": "invalid records"}
             clean = []
+            meshes: list = []
+            textures: list = []
             for r in records:
                 if not isinstance(r, dict):
                     return {"ok": False, "status": "bad_request", "message": "invalid record"}
@@ -245,22 +266,47 @@ class AuthServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
                             rec["geometry"] = gvals
                     except (TypeError, ValueError):
                         pass
+                mesh = r.get("mesh")
+                if isinstance(mesh, list):
+                    # canonical 468x3 mesh (or flat 1404); encrypted at rest
+                    try:
+                        import numpy as _np
+                        arr = _np.asarray(mesh, dtype=_np.float32)
+                        if arr.size == 468 * 3 and _np.all(_np.isfinite(arr)):
+                            meshes.append(arr.reshape(468, 3))
+                            tex = r.get("texture")
+                            if isinstance(tex, list):
+                                tv = _np.asarray(tex, dtype=_np.float32).reshape(-1)
+                                textures.append(tv[:1024].tolist() if tv.size and _np.all(_np.isfinite(tv)) else [])
+                            else:
+                                textures.append([])
+                    except Exception:
+                        pass
                 clean.append(rec)
             condition = str(req.get("condition", "plain"))[:32]
             append = bool(req.get("append", False))
             try:
                 g = st.gallery.enroll(user, clean, append=append, condition=condition)
+                if meshes:
+                    st.gallery.attach_mesh_packet(user, meshes, textures=textures, append=append)
+                    g = st.gallery.load(user) or g
+                elif not append:
+                    st.gallery.clear_mesh_packet(user)
             except Exception as exc:
                 return {"ok": False, "status": "enroll_failed", "message": str(exc)}
             st.auth._clear_failures(user)
             real = sum(1 for r in clean if r["source"].endswith("real"))
             sim = len(clean) - real
+            meta = st.gallery.mesh_metadata(user)
             return {"ok": True, "status": "enrolled", "user": user,
                     "real": real, "simulated": sim, "records": len(clean),
                     "anchors": len(g.get("anchors", [])),
                     "adaptive": len(g.get("adaptive", [])),
+                    "meshes": meta.get("count", 0),
+                    "geometry_anchors": st.gallery.geometry_anchor_count(user),
                     "condition": condition,
-                    "message": f"Facial Scan enrolled ({real} real + {sim} simulated templates)."}
+                    "message": (f"Facial Scan enrolled ({real} live lighting views + {sim} simulated, "
+                                f"{meta.get('count', 0)} 3D meshes encrypted).")}
         if cmd == "get_policy":
             user = str(req.get("user", ""))
             target_uid = _user_uid(user)
@@ -325,6 +371,12 @@ class AuthServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
                 return {"ok": True, "face_found": False, "status": "not_enrolled",
                         "message": "Facial Scan is not enrolled for this account."}
             from .light_edit import relight_face
+            from .mesh import best_mesh_distance, best_texture_similarity
+            try:
+                mesh_packet = st.gallery.load_mesh_packet(user)
+                mesh_textures = st.gallery.load_texture_packet(user) if mesh_packet else []
+            except Exception:
+                mesh_packet, mesh_textures = None, []
             work, dets, det_method = st.engine.detect_best(frame, thorough=True)
             det = select_primary_face(dets, work.shape[1], work.shape[0]) if dets else None
             if det is None:
@@ -338,23 +390,57 @@ class AuthServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
                 work, fill = relight_face(work, (det.x, det.y, det.w, det.h),
                                           target_luma=108.0, max_gain=3.2)
             q = st.engine.face_quality(work, det)
-            aligned = st.engine.align(work, det.landmarks)
-            emb = st.engine.embed(aligned)
+            views, _fill2, _q2, cinfo = st.engine.embedding_views(work, det, relight=False)
             probs = st.engine.liveness_probs(work, (det.x, det.y, det.w, det.h))
             real = float(probs[1])
             geom = landmark_geometry(det.landmarks)
             geom_dist = st.gallery.geometry_distance(gallery, geom)
-            m = st.gallery.match(gallery, emb)
+            best = None
+            view_scores = {}
+            for tag, _aligned, emb_v in views:
+                m_v = st.gallery.match(gallery, emb_v)
+                view_scores[tag] = round(float(m_v["sim"]), 4)
+                if best is None or m_v["sim"] > best[0]["sim"]:
+                    best = (m_v, tag)
+            if best is None:
+                return {"ok": True, "face_found": False, "status": "no_face",
+                        "message": "Face found but embedding failed."}
+            m, best_view = best
             geom_ok = geom_dist is None or geom_dist <= st.policy.geometry_max_dist
+            mesh_dist = None
+            mesh_ok = True
+            tex_sim = None
+            if mesh_packet:
+                live_mesh = st.engine.face_mesh(work, det)
+                if live_mesh is not None:
+                    mesh_dist = best_mesh_distance(mesh_packet, live_mesh[1])
+                    mesh_ok = mesh_dist is not None and mesh_dist <= st.policy.mesh_max_dist
+                if mesh_textures:
+                    try:
+                        query_tex = st.engine.face_texture(views[0][1])
+                        tex_sim = best_texture_similarity(mesh_textures, query_tex)
+                    except Exception:
+                        tex_sim = None
             verified = (m["sim"] >= st.policy.match_threshold and
-                        real >= st.policy.liveness_threshold and geom_ok)
+                        real >= st.policy.liveness_threshold and geom_ok and mesh_ok)
             return {
                 "ok": True, "face_found": True, "verified": bool(verified),
                 "score": round(float(m["sim"]), 4),
                 "threshold": st.policy.match_threshold,
                 "anchor_max": round(float(m["anchor_max"]), 4),
+                "best_view": best_view,
+                "view_scores": view_scores,
+                "color_cast": cinfo.get("cast"),
+                "color_norm": bool(cinfo.get("applied")),
                 "geometry_dist": None if geom_dist is None else round(float(geom_dist), 4),
                 "geometry_max": st.policy.geometry_max_dist,
+                "mesh_dist": None if mesh_dist is None else round(float(mesh_dist), 4),
+                "mesh_max": st.policy.mesh_max_dist,
+                "mesh_enrolled": bool(mesh_packet),
+                "mesh_ok": bool(mesh_ok),
+                "mesh_points": 468 if mesh_packet else 0,
+                "texture_similarity": None if tex_sim is None else round(float(tex_sim), 4),
+                "textures_enrolled": len(mesh_textures),
                 "face_luma": round(float(q.get("luma", 0)), 1),
                 "raw_face_luma": round(raw_luma, 1),
                 "fill": fill,
@@ -365,7 +451,9 @@ class AuthServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
                 "status": "match" if verified else "no_match",
                 "message": "Recognition verified" if verified else (
                     "Geometry mismatch" if not geom_ok else (
-                        "Liveness failed" if real < st.policy.liveness_threshold else "Embedding similarity below threshold")),
+                        "3D mesh mismatch" if not mesh_ok else (
+                            "Liveness failed" if real < st.policy.liveness_threshold else
+                            "Embedding similarity below threshold"))),
             }
         if cmd == "save_light_profile":
             prof = req.get("profile")

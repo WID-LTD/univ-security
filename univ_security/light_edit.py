@@ -71,6 +71,64 @@ def gamma_lift(frame_bgr: np.ndarray, gamma: float = 0.55) -> np.ndarray:
     return np.clip(255.0 * np.power(frame_bgr.astype(np.float32) / 255.0, gamma), 0, 255).astype(np.uint8)
 
 
+def normalize_color_cast(frame_bgr: np.ndarray, strength: float = 0.85):
+    """Reduce coloured-light cast on a face crop (BGR, e.g. an aligned 112x112).
+
+    Grey-world in linearised light, restricted to usable face pixels, with gains
+    clamped and luminance-preserving. This is deliberately a *soft* correction:
+    normal warm skin should not be bleached, while strong blue/green/red screen
+    or LED light is pulled back toward neutral. Returns ``(out_bgr, info)``.
+
+    The correction is only applied when the channel ratio is clearly beyond
+    normal skin variation; otherwise the input is returned unchanged so raw
+    recognition benefits from untouched pixels.
+    """
+    if frame_bgr is None or frame_bgr.size == 0:
+        return frame_bgr, {"applied": False, "cast": 1.0}
+    src = frame_bgr.astype(np.float32)
+    h, w = src.shape[:2]
+    # Central region of an aligned crop / face ROI; avoid background corners.
+    y0, y1 = int(h * 0.18), max(int(h * 0.82), int(h * 0.18) + 1)
+    x0, x1 = int(w * 0.16), max(int(w * 0.84), int(w * 0.16) + 1)
+    roi = src[y0:y1, x0:x1]
+    gray = cv2.cvtColor(roi.astype(np.uint8), cv2.COLOR_BGR2GRAY).astype(np.float32) if roi.size else np.zeros(1, np.float32)
+    usable = (gray > 18.0) & (gray < 248.0)
+    if int(usable.sum()) < 24:
+        usable = gray > 8.0
+    if int(usable.sum()) < 12:
+        return frame_bgr, {"applied": False, "cast": 1.0}
+    # Mean linear light per BGR channel over usable face pixels.
+    lin = np.power(np.clip(roi / 255.0, 0.0, 1.0), 2.2)
+    vals = []
+    for c in range(3):
+        v = lin[..., c][usable]
+        vals.append(float(v.mean()) if v.size else 0.0)
+    vals = [max(v, 1e-4) for v in vals]
+    ratio = max(vals) / min(vals)
+    # Normal skin can already be ~1.5x between blue and red in linear light;
+    # only treat a stronger deviation as an illuminant cast.
+    if ratio < 1.85:
+        return frame_bgr, {"applied": False, "cast": round(float(ratio), 2),
+                           "gain_bgr": [1.0, 1.0, 1.0], "strength": 0.0}
+    # Target neutral linear channel levels, compensated to preserve Rec.601 luma.
+    weights = (0.114, 0.587, 0.299)
+    raw_g = [1.0 / v for v in vals]
+    denom = sum(w * g for w, g in zip(weights, raw_g)) or 1.0
+    gains = np.clip([g / denom for g in raw_g], 0.42, 2.4)
+    # Re-normalise after clamping so brightness stays stable.
+    luma_gain = sum(w * g for w, g in zip(weights, gains)) or 1.0
+    gains = gains / luma_gain
+    amt = float(max(0.0, min(0.92, strength * min(1.0, (ratio - 1.55) / 1.8))))
+    eff = 1.0 + (gains - 1.0) * amt
+    out_lin = lin * eff[None, None, :]
+    out_roi = np.clip(np.power(np.clip(out_lin, 0.0, 1.0), 1.0 / 2.2) * 255.0, 0, 255).astype(np.uint8)
+    out = frame_bgr.copy()
+    out[y0:y1, x0:x1] = out_roi
+    info = {"applied": True, "cast": round(float(ratio), 2),
+            "gain_bgr": [round(float(g), 3) for g in eff], "strength": round(amt, 2)}
+    return out, info
+
+
 def _smoothstep(x, lo: float, hi: float):
     t = np.clip((x - lo) / max(1e-6, hi - lo), 0.0, 1.0)
     return t * t * (3.0 - 2.0 * t)

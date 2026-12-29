@@ -8,6 +8,9 @@ from pathlib import Path
 PKG_ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = Path(os.environ.get("UNIV_DATA_DIR", "/var/lib/univ-security"))
 RUN_DIR = Path(os.environ.get("UNIV_RUN_DIR", "/run/univ-security"))
+# Emergency kill-switch marker outside the systemd RuntimeDirectory (which is
+# removed when the service stops), world-readable so PAM skips biometrics silently.
+EMERGENCY_RUN_MARKER = Path(os.environ.get("UNIV_EMERGENCY_MARKER", "/run/univ-security.disabled"))
 SOCKET_PATH = Path(os.environ.get("UNIV_SOCKET", str(RUN_DIR / "daemon.sock")))
 MODELS_DIR = Path(os.environ.get("UNIV_MODELS", str(PKG_ROOT / "models")))
 AUDIT_LOG = DATA_DIR / "audit.jsonl"
@@ -18,6 +21,7 @@ MODEL_FILES = {
     "yunet": "yunet.onnx",
     "arcface": "arcface_mbf.onnx",
     "liveness": "minifasnet_v2.onnx",
+    "face_mesh": "face_mesh.onnx",
 }
 
 
@@ -30,6 +34,9 @@ class Policy:
     liveness_threshold: float = 0.70
     # Eye/nose/mouth landmark geometry consistency (normalized eye-distance units)
     geometry_max_dist: float = 0.20
+    # Dense 3D mesh shape guard (canonical eye-distance units, robust RMS).
+    # Checked only when an encrypted mesh packet is present for the user.
+    mesh_max_dist: float = 0.42
     # Adaptive (aging / accessory) memory
     max_adaptive_slots: int = 8
     adaptive_interval_hours: float = float(os.environ.get("UNIV_ADAPTIVE_INTERVAL_H", "12"))

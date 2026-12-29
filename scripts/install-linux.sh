@@ -17,11 +17,11 @@ echo "$BK" > "$TARGET_HOME/univ-security-backups/LATEST_INSTALL"
 
 echo "== 1. Python dependencies (expects .venv next to repo) =="
 if [ ! -x "$ROOT/.venv/bin/python" ]; then
-  echo "Create the venv first: cd $ROOT && uv venv --system-site-packages --python /usr/bin/python3 .venv && uv pip install --python .venv/bin/python numpy opencv-python-headless onnxruntime pillow" >&2
+  echo "Create the venv first: cd $ROOT && uv venv --system-site-packages --python /usr/bin/python3 .venv && uv pip install --python .venv/bin/python numpy opencv-python-headless onnxruntime pillow cryptography" >&2
   exit 1
 fi
-if [ ! -f "$ROOT/models/yunet.onnx" ] || [ ! -f "$ROOT/models/arcface_mbf.onnx" ] || [ ! -f "$ROOT/models/minifasnet_v2.onnx" ]; then
-  echo "Missing face models. See $ROOT/models/README.md" >&2
+if [ ! -f "$ROOT/models/yunet.onnx" ] || [ ! -f "$ROOT/models/arcface_mbf.onnx" ] || [ ! -f "$ROOT/models/minifasnet_v2.onnx" ] || [ ! -f "$ROOT/models/face_mesh.onnx" ]; then
+  echo "Missing face models (including live 3D face_mesh.onnx). See $ROOT/models/README.md" >&2
   exit 1
 fi
 
@@ -45,7 +45,8 @@ echo "== 4. Install and start daemon =="
 sed "s#/home/wizzyboypondec/projects/univ-security#$ROOT#g" \
   "$ROOT/packaging/systemd/univ-security.service" > /etc/systemd/system/univ-security.service
 systemctl daemon-reload
-systemctl enable --now univ-security.service
+systemctl enable univ-security.service
+systemctl restart univ-security.service
 
 echo "== 5. Launcher + native System Settings KCM page (same window, no separate app entry) =="
 ln -sf "$ROOT/bin/univ-security" /usr/local/bin/univ-security
@@ -62,7 +63,13 @@ if id "$TARGET_USER" >/dev/null 2>&1 && command -v kwriteconfig6 >/dev/null; the
   sudo -u "$TARGET_USER" kwriteconfig6 --file kscreenlockerrc --group Authenticators --key Fingerprint true || true
 fi
 LOCK_QML=/usr/share/plasma/shells/org.kde.plasma.desktop/contents/lockscreen/MainBlock.qml
+LOCK_BK_DIR="$TARGET_HOME/univ-security-backups/lockscreen"
 if [ -f "$LOCK_QML" ] && grep -q "(or scan your smartcard)" "$LOCK_QML"; then
+  mkdir -p "$LOCK_BK_DIR"
+  if [ ! -f "$LOCK_BK_DIR/MainBlock.qml.orig" ]; then
+    cp -a "$LOCK_QML" "$LOCK_BK_DIR/MainBlock.qml.orig"
+    chown "$TARGET_USER:" "$LOCK_BK_DIR" "$LOCK_BK_DIR/MainBlock.qml.orig" 2>/dev/null || true
+  fi
   cp -a "$LOCK_QML" "$BK/MainBlock.qml.orig"
   sed -i 's/(or scan your smartcard)/(or use Facial Scan)/' "$LOCK_QML"
 fi

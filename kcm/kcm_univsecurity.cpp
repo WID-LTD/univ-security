@@ -134,7 +134,7 @@ private:
         frow->addWidget(m_faceDelete);
         frow->addStretch(1);
         fv->addLayout(frow);
-        auto *faceHint = new QLabel(QStringLiteral("One face per account. Opens a live preview wizard with a full-face dot mesh, distance guidance, background blur and automatic simulated glasses / mask / aging / low-light / glare — no extra buttons needed. Captures are never stored as photos, only numeric templates."));
+        auto *faceHint = new QLabel(QStringLiteral("One face per account. Opens a live preview wizard with a real-time 468-point 3D face mesh, distance guidance, background blur and a brief (~0.7 s) screen colour/dot light stage. Lighting/occlusion variants are built live; captures are never stored as photos — only numeric templates and an AES-256-GCM encrypted mesh/texture packet."));
         faceHint->setWordWrap(true);
         fv->addWidget(faceHint);
         root->addWidget(faceBox);
@@ -186,7 +186,7 @@ private:
         root->addWidget(refreshBtn, 0, Qt::AlignLeft);
         connect(refreshBtn, &QPushButton::clicked, this, &UnivSecurityKcm::refresh);
 
-        auto *note = new QLabel(QStringLiteral("Passwords stay in charge: Facial Scan auto-runs in the lock-screen biometric slot on Plasma 6.7.5 and Print Scan uses KDE's native fingerprint option; both fall back to your password. With a 720p RGB webcam there is no IR/depth — this is a convenience unlock, not Face ID-grade spoof resistance."));
+        auto *note = new QLabel(QStringLiteral("Passwords stay in charge: Facial Scan auto-runs in the lock-screen biometric slot on Plasma 6.7.5 and Print Scan uses KDE's native fingerprint option; both fall back to your password. Emergency password-only mode: run `sudo univ-security emergency-off` in a terminal (re-enable with emergency-on; password/sudo/polkit are never changed). With a 720p RGB webcam there is no IR/depth — this is a convenience unlock, not Face ID-grade spoof resistance."));
         note->setWordWrap(true);
         root->addWidget(note);
         root->addStretch(1);

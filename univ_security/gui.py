@@ -63,6 +63,7 @@ class FaceMeshWidget(QWidget):
         self.angle = 0.0
         self.scan_y = -1.1
         self.pulse = 0.0
+        self.live_canonical = None  # real per-user 468x3 mesh once captured
         self.pts, self.edges = self._build_face()
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._tick)
@@ -104,6 +105,32 @@ class FaceMeshWidget(QWidget):
         self.state = state
         if state == "scanning":
             self.scan_y = -1.1
+        self.update()
+
+    def set_live_mesh(self, canonical) -> None:
+        """Show the real captured 3D face mesh (canonical Nx3) instead of the placeholder."""
+        if canonical is None:
+            self.live_canonical = None
+            self.update()
+            return
+        try:
+            q = np.asarray(canonical, dtype=np.float32).reshape(-1, 3)
+            if q.shape[0] < 32 or not np.isfinite(q).all():
+                self.live_canonical = None
+                self.update()
+                return
+            center = q.mean(axis=0)
+            q = q - center
+            scale = float(np.max(np.abs(q[:, :2])))
+            if scale < 1e-4:
+                scale = 1.0
+            # Fit into the same [-0.8, 0.8] display volume as the placeholder.
+            q = q / scale * 0.78
+            # The mesh z is relative depth; amplify slightly so the relief reads in 3D.
+            q[:, 2] *= 1.25
+            self.live_canonical = q
+        except Exception:
+            self.live_canonical = None
         self.update()
 
     def _tick(self) -> None:
@@ -158,10 +185,13 @@ class FaceMeshWidget(QWidget):
             k = 2.9 / (3.1 - zr2)
             return QPointF(cx + xr * R * k, cy + yr * R * k), zr2
 
-        projected = [project(pt) for pt in self.pts]
-        # mesh edges
+        live = self.live_canonical is not None
+        pts = self.live_canonical if live else self.pts
+        edges = [] if live else self.edges
+        projected = [project(pt) for pt in pts]
+        # mesh edges (placeholder only; real live mesh draws dense points)
         p.setBrush(Qt.BrushStyle.NoBrush)
-        for a, b in self.edges:
+        for a, b in edges:
             (pa, za), (pb, zb) = projected[a], projected[b]
             alpha = int(max(16, min(75, 46 + (za + zb) * 26)))
             p.setPen(QPen(QColor(base.red(), base.green(), base.blue(), alpha), 0.8))
@@ -181,9 +211,9 @@ class FaceMeshWidget(QWidget):
         order = sorted(range(len(projected)), key=lambda i: projected[i][1])
         for i in order:
             q, z = projected[i]
-            y3 = self.pts[i][1]
+            y3 = pts[i][1]
             hot = self.state == "scanning" and abs(y3 - self.scan_y) < 0.055
-            radius = (2.5 if hot else 1.35) * (0.85 + max(0.0, z) * 0.35)
+            radius = ((2.5 if not live else 1.9) if hot else 1.35) * (0.85 + max(0.0, z) * 0.35)
             if hot:
                 col = QColor(255, 255, 255, 245)
             else:
@@ -320,6 +350,7 @@ class CameraPreview(QWidget):
         self.blur_qimg: QImage | None = None
         self.frame_w, self.frame_h = 640, 480
         self.det = None
+        self.mesh_points = None  # real live 468x3 points from the ONNX face mesh
         self.state = "preview"
         self.phase = "real"
         self.guidance = ""
@@ -357,6 +388,11 @@ class CameraPreview(QWidget):
 
     def set_phase(self, phase: str) -> None:
         self.phase = phase
+        self.update()
+
+    def set_mesh(self, points) -> None:
+        """Attach the real live 3D mesh (full-frame coordinates) or None."""
+        self.mesh_points = points
         self.update()
 
     def _tick(self) -> None:
@@ -461,18 +497,36 @@ class CameraPreview(QWidget):
                     p.drawLine(QPointF(mcx + s * bw * 0.20, mcy + bh * 0.16),
                                QPointF(mcx + s * bw * 0.27, mcy + bh * 0.26))
 
-            # ---- dense face mesh dots across all face skin --------------
+            # ---- live 468-point 3D face mesh overlay ---------------------
             mesh_accent = QColor(accent)
-            for (x, y, z) in self.mesh_pts:
-                px = mcx + (x / 0.86) * bw * 0.52
-                py = mcy + (y / 1.04) * bh * 0.52
-                if abs(x / 0.80) ** 2 + abs(y / 1.02) ** 2 > 1.0:
-                    continue
-                a = int(max(40, min(205, 120 + z * 160)))
-                p.setPen(Qt.PenStyle.NoPen)
-                p.setBrush(QColor(mesh_accent.red(), mesh_accent.green(), mesh_accent.blue(), a))
-                r = 1.55 if z > 0.25 else 1.15
-                p.drawEllipse(QPointF(px, py), r, r)
+            if self.mesh_points is not None and len(self.mesh_points) > 0:
+                pts = np.asarray(self.mesh_points, dtype=np.float32).reshape(-1, 3)
+                zspan = float(np.percentile(pts[:, 2], 95) - np.percentile(pts[:, 2], 5)) if len(pts) > 8 else 1.0
+                for (x, y, z) in pts:
+                    if not np.isfinite([x, y, z]).all():
+                        continue
+                    if x < 0 or y < 0 or x > self.frame_w or y > self.frame_h:
+                        continue
+                    px = img_rect.left() + (self.frame_w - x) * sx
+                    py = img_rect.top() + y * sy
+                    depth = float(np.clip((z - np.percentile(pts[:, 2], 5)) / max(zspan, 1e-3), 0.0, 1.0))
+                    a = int(90 + 135 * depth)
+                    p.setPen(Qt.PenStyle.NoPen)
+                    p.setBrush(QColor(mesh_accent.red(), mesh_accent.green(), mesh_accent.blue(), a))
+                    r = 1.15 + 0.75 * depth
+                    p.drawEllipse(QPointF(px, py), r, r)
+            else:
+                # stylised fallback while the mesh model warms up
+                for (x, y, z) in self.mesh_pts:
+                    px = mcx + (x / 0.86) * bw * 0.52
+                    py = mcy + (y / 1.04) * bh * 0.52
+                    if abs(x / 0.80) ** 2 + abs(y / 1.02) ** 2 > 1.0:
+                        continue
+                    a = int(max(40, min(205, 120 + z * 160)))
+                    p.setPen(Qt.PenStyle.NoPen)
+                    p.setBrush(QColor(mesh_accent.red(), mesh_accent.green(), mesh_accent.blue(), a))
+                    r = 1.55 if z > 0.25 else 1.15
+                    p.drawEllipse(QPointF(px, py), r, r)
 
             # ---- animated scan sweep always visible on the face ---------
             if self.state in ("capturing", "processing"):
@@ -560,16 +614,28 @@ class FaceProcessWorker(QThread):
             records = []
             best_aligned = None
             geom_best = None
+            mesh_count = 0
             for _, fr, det in chosen:
-                aligned = self.engine.align(fr, det.landmarks)
-                if best_aligned is None:
-                    best_aligned = aligned
                 geom = landmark_geometry(det.landmarks)
                 if geom_best is None:
                     geom_best = geom
-                emb = self.engine.embed(aligned)
-                records.append({"embedding": emb.tolist(), "condition": self.condition,
-                                "source": "gui_real", "geometry": geom.tolist()})
+                views, _fill, _q, _cinfo = self.engine.embedding_views(fr, det)
+                mesh = self.engine.face_mesh(fr, det)
+                for tag, aligned, emb in views:
+                    if tag == "raw" and best_aligned is None:
+                        best_aligned = aligned
+                    cond = self.condition if tag == "raw" else f"{self.condition}+{tag}"
+                    rec = {"embedding": emb.tolist(), "condition": cond[:32],
+                           "source": "gui_real", "geometry": geom.tolist()}
+                    # Attach one encrypted-packet mesh + dense texture record per real frame.
+                    if tag == "raw" and mesh is not None:
+                        rec["mesh"] = np.asarray(mesh[1], dtype=np.float32).reshape(-1).round(5).tolist()
+                        try:
+                            rec["texture"] = self.engine.face_texture(self.engine.align(fr, det.landmarks))
+                        except Exception:
+                            rec["texture"] = []
+                        mesh_count += 1
+                    records.append(rec)
             if best_aligned is not None:
                 for tag, var in self.engine.simulate_variants(best_aligned):
                     emb = self.engine.embed(var)
@@ -612,6 +678,9 @@ class FaceEnrollWizard(QDialog):
         self.face_streak = 0
         self.worker: FaceProcessWorker | None = None
         self.req_worker: RequestWorker | None = None
+        self.flash = None            # LightStageOverlay during the first ~0.75 s
+        self.flash_start = 0.0
+        self.live_mesh_count = 0
 
         self.setWindowTitle("Facial Scan Setup — UNIV SECURITY")
         self.resize(1020, 660)
@@ -640,8 +709,9 @@ class FaceEnrollWizard(QDialog):
         self.progress = QProgressBar(); self.progress.setRange(0, 100); self.progress.setValue(0)
         side.addWidget(self.progress)
         self.hint = QLabel("The person looking straight at the camera is kept in focus; other faces/background are blurred and ignored. "
-                           "Setup takes about 6–7 seconds: real capture, then live simulated glasses, mask, aging, low light and glare — "
-                           "and those same variants are added to your encrypted templates.")
+                           "The live 468-point 3D mesh is built on-device while you hold still. A brief screen colour/dot light burst "
+                           "helps in dim/coloured light; glasses, mask, aging, low light and glare anchors are then generated and saved "
+                           "as encrypted numeric templates — no photos are stored.")
         self.hint.setWordWrap(True); self.hint.setStyleSheet(f"color: {MUTED}; font-size: 12px;")
         side.addWidget(self.hint)
         brow = QHBoxLayout()
@@ -670,9 +740,11 @@ class FaceEnrollWizard(QDialog):
             self.phase = "preview"
             self.preview.set_state("preview")
             self.preview.set_phase("real")
+            self.preview.set_mesh(None)
+            self.mesh.set_live_mesh(None)
             self.mesh.set_state("idle")
             self.btn_main.setEnabled(True); self.btn_main.setText("Start Scan")
-            self.step_label.setText("Position your face in the frame — the scan starts automatically when centred and at the right distance.")
+            self.step_label.setText("Position your face in the frame — the live 3D mesh starts when you are centred and at the right distance.")
             self.timer.start(33)
         except Exception as exc:
             self.phase = "error"
@@ -708,11 +780,17 @@ class FaceEnrollWizard(QDialog):
         except Exception:
             dets = []
         primary = None
+        live_mesh = None
         if self.engine is not None and dets:
             from .vision import select_primary_face
             primary = select_primary_face(dets, frame.shape[1], frame.shape[0])
+        if primary is not None and self.engine is not None:
+            live_mesh = self.engine.face_mesh(frame, primary)
         guide, ready = self._guidance(primary, frame.shape[1], frame.shape[0]) if self.phase == "preview" else ("", True)
         self.preview.set_frame(frame, primary, guide)
+        self.preview.set_mesh(live_mesh[0] if live_mesh is not None else None)
+        if live_mesh is not None:
+            self.mesh.set_live_mesh(live_mesh[1])
         if self.phase == "preview":
             if ready and primary is not None:
                 self.face_streak += 1
@@ -725,12 +803,23 @@ class FaceEnrollWizard(QDialog):
         elif self.phase == "capturing":
             now = time.monotonic()
             elapsed = now - self.capture_start
-            if primary is not None and now - self.last_collect >= 0.10:
+            # Active screen light stage during the first part of the live capture.
+            if self.flash is not None:
+                if elapsed < 0.72:
+                    from .lightstage import PATTERNS
+                    idx = min(len(PATTERNS) - 1, int(elapsed / 0.10))
+                    self.flash.set_pattern(PATTERNS[idx][0])
+                else:
+                    self._stop_flash()
+            if primary is not None and now - self.last_collect >= 0.06:
                 try:
                     q = self.engine.face_quality(frame, primary)
-                    if q["ok"] and q["size"] >= 72 and q["sharpness"] >= 4.0 and q["luma"] >= 16:
+                    if (q["ok"] and q["size"] >= 72 and q["sharpness"] >= 4.0 and
+                            16 <= q["luma"] <= 245):
                         self.collected.append(frame)
                         self.last_collect = now
+                        if live_mesh is not None:
+                            self.live_mesh_count += 1
                 except Exception:
                     pass
             # determine active simulation phase
@@ -751,20 +840,37 @@ class FaceEnrollWizard(QDialog):
             if elapsed >= self.capture_duration:
                 self._finish_capture()
 
+    def _stop_flash(self) -> None:
+        if self.flash is not None:
+            try:
+                self.flash.stop()
+            except Exception:
+                pass
+            self.flash = None
+
     def _begin_capture(self) -> None:
         self.phase = "capturing"
         self.phase_name = "real"
         self.capture_start = time.monotonic()
         self.collected = []
         self.last_collect = 0.0
+        self.live_mesh_count = 0
         self.preview.set_state("capturing")
         self.preview.set_phase("real")
         self.mesh.set_state("scanning")
         self.step_label.setText(self.PHASES[0][2] + "…")
         self.btn_main.setEnabled(False)
         self.progress.setValue(0)
+        try:
+            from .lightstage import LightStageOverlay
+            self.flash = LightStageOverlay(self)
+            self.flash.start()
+            self.flash.set_pattern("white")
+        except Exception:
+            self.flash = None
 
     def _finish_capture(self) -> None:
+        self._stop_flash()
         self.phase = "processing"
         self.timer.stop()
         try:
@@ -776,7 +882,7 @@ class FaceEnrollWizard(QDialog):
             return
         self.preview.set_state("processing")
         self.mesh.set_state("scanning")
-        self.step_label.setText("Building your facial templates (real + simulated dark/glare/glasses/mask/aging)…")
+        self.step_label.setText("Building live 3D mesh and lighting-invariant templates (colour casts + dark/glare/glasses/mask/aging)…")
         self.worker = FaceProcessWorker(self.engine, list(self.collected), self.condition, self)
         self.worker.done.connect(self._records_ready)
         self.worker.start()
@@ -799,8 +905,9 @@ class FaceEnrollWizard(QDialog):
             self.mesh.set_state("success")
             self.progress.setValue(100)
             self.step_label.setText(
-                f"Facial Scan ready ✓ — {res.get('real', 0)} real + {res.get('simulated', 0)} simulated templates saved "
-                f"({res.get('anchors', 0)} total anchors)."
+                f"Facial Scan ready ✓ — {res.get('real', 0)} live lighting views + {res.get('simulated', 0)} simulated templates, "
+                f"{res.get('meshes', 0)} live 3D meshes encrypted ({res.get('anchors', 0)} anchors, "
+                f"geometry {res.get('geometry_anchors', 0)})."
             )
             self.btn_main.setEnabled(True); self.btn_main.setText("Done")
             self.btn_close.setText("Close")
@@ -808,6 +915,7 @@ class FaceEnrollWizard(QDialog):
             self._fail(res.get("message", "Could not save templates.") + " " + str(res.get("detail", "")))
 
     def _fail(self, msg: str) -> None:
+        self._stop_flash()
         self.phase = "error"
         self.preview.set_state("error")
         self.mesh.set_state("error")
@@ -829,6 +937,7 @@ class FaceEnrollWizard(QDialog):
             self._begin_capture()
 
     def done(self, r: int) -> None:
+        self._stop_flash()
         self.timer.stop()
         if self.cam is not None:
             try:
@@ -838,6 +947,7 @@ class FaceEnrollWizard(QDialog):
         super().done(r)
 
     def reject(self) -> None:
+        self._stop_flash()
         self.timer.stop()
         if self.cam is not None:
             try:
@@ -1279,8 +1389,11 @@ class MainWindow(QMainWindow):
             "Password unlock is untouched.\n"
             "• Boot login (plasmalogin) is password-only on purpose: biometric prompts before pam_unix block "
             "password input and make login look broken. Facial Scan starts again on the lock screen after login.\n"
-            "• Embeddings are stored root-only in /var/lib/univ-security with a hash-chained audit log; "
-            "no raw camera frames are saved and nothing leaves your computer.\n"
+            "• A live 468-point 3D face mesh is drawn during setup and checked at unlock when enrolled; "
+            "the encrypted mesh + dense texture packet is AES-256-GCM protected under root-only "
+            "/var/lib/univ-security. No raw camera frames are saved and nothing leaves your computer.\n"
+            "• Setup briefly uses the screen as a colour/dot light stage (~0.7 s) to help dim/coloured "
+            "rooms; raw, relit and colour-normalised views are matched and the best verified frame wins.\n"
             "• Adaptive memory only adds a template after a high-confidence, liveness-passed unlock, "
             "with time, novelty and anchor-drift gates.\n"
             "• Honest limits: RGB-only webcam, no IR/depth; Face ID-grade spoof resistance is not possible. "
@@ -1318,8 +1431,8 @@ class MainWindow(QMainWindow):
         if res.get("ok"):
             self.face_widget.set_state("success")
             self.face_msg.setText(
-                f"Enrolled {res.get('real', 0)} real + {res.get('simulated', 0)} simulated templates "
-                f"({condition}). Total anchors: {res.get('anchors', 0)}."
+                f"Enrolled {res.get('real', 0)} live lighting views + {res.get('simulated', 0)} simulated, "
+                f"{res.get('meshes', 0)} encrypted 3D meshes ({condition}). Total anchors: {res.get('anchors', 0)}."
             )
         else:
             self.face_widget.set_state("error")
@@ -1402,11 +1515,19 @@ class MainWindow(QMainWindow):
         self.btn_face_setup.setText("Re-enroll Facial Scan" if enrolled else "Set Up Facial Scan")
         if enrolled:
             conds = res.get("conditions", {})
-            ct = ", ".join(f"{k}×{v}" for k, v in sorted(conds.items()))
+            # Keep the status line compact: group simulated/lighting variants.
+            cond_short = {k: v for k, v in conds.items() if not k.startswith("sim_")}
+            ct = ", ".join(f"{k}×{v}" for k, v in sorted(cond_short.items()))
+            mesh = res.get("mesh") or {}
+            mesh_txt = f"{mesh.get('count', 0)} encrypted 3D meshes" if mesh.get("present") else "no 3D mesh yet"
+            geom_txt = "geometry guard on" if res.get("geometry_guard") else "geometry guard OFF"
             self.face_status.setText(
-                f"Enrolled ✓  anchors: {res.get('anchors')}  ({ct})  ·  adaptive memory: "
+                f"Enrolled ✓  anchors: {res.get('anchors')}  ({ct}; + simulated lighting variants)  ·  "
+                f"{mesh_txt}  ·  {geom_txt}  ·  adaptive memory: "
                 f"{res.get('adaptive')}/{res.get('max_adaptive')}  ·  threshold {res.get('match_threshold')}  ·  "
                 f"liveness ≥ {res.get('liveness_threshold')}"
+                + ("" if (mesh.get("present") and res.get("geometry_guard")) else
+                   "  — re-enroll to activate the full 3D mesh/geometry guard.")
             )
         else:
             self.face_status.setText("Not enrolled yet — press “Set Up Facial Scan” and look at the camera.")

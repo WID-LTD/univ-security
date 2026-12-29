@@ -53,6 +53,156 @@ class Gallery:
     def user_path(self, username: str) -> Path:
         return self.users_dir / f"{self.validate_user(username)}.json"
 
+    def mesh_path(self, username: str) -> Path:
+        return self.users_dir / f"{self.validate_user(username)}.mesh.enc"
+
+    def _cipher(self):
+        from .crypto import TemplateCipher
+        return TemplateCipher(self.data_dir / "keys" / "template.key")
+
+    def attach_mesh_packet(self, username: str, meshes: list, textures: list | None = None,
+                           append: bool = False) -> dict:
+        """Encrypt dense 3D mesh + texture descriptors and update metadata.
+
+        ``meshes`` is a list of canonical (468,3) arrays/lists or flat lists.
+        ``textures`` (optional) aligns one-for-one with ``meshes`` and holds
+        compact numeric dense texture descriptors. Only numbers are stored; no
+        raw face image/pixels are included.
+        """
+        from .crypto import packet_sha256
+        entries: list[dict] = []
+        if append and self.mesh_path(username).exists():
+            try:
+                entries.extend(self._load_packet_entries(username))
+            except Exception:
+                entries = []
+        tex_list = list(textures or [])
+        new_entries: list[dict] = []
+        for i, m in enumerate(meshes or []):
+            try:
+                arr = np.asarray(m, dtype=np.float32)
+            except Exception:
+                continue
+            if arr.ndim == 1 and arr.size == 468 * 3:
+                arr = arr.reshape(468, 3)
+            if arr.shape != (468, 3) or not np.all(np.isfinite(arr)):
+                continue
+            tex_flat: list[float] = []
+            if i < len(tex_list) and tex_list[i] is not None:
+                try:
+                    t = np.asarray(tex_list[i], dtype=np.float32).reshape(-1)
+                    if t.size and np.all(np.isfinite(t)):
+                        tex_flat = t[:1024].round(4).tolist()
+                except Exception:
+                    tex_flat = []
+            new_entries.append({"mesh": arr.reshape(-1).round(5).tolist(), "texture": tex_flat})
+        entries.extend(new_entries)
+        entries = entries[-16:]
+        pkt = self.mesh_path(username)
+        meta = {"file": pkt.name, "count": len(entries), "alg": "AES-256-GCM"}
+        if entries:
+            envelope = self._cipher().encrypt(
+                {"version": 1, "user": username, "entries": entries}, aad=username.encode())
+            pkt.parent.mkdir(parents=True, exist_ok=True)
+            tmp = pkt.with_suffix(".tmp")
+            tmp.write_text(json.dumps(envelope, separators=(",", ":")))
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, pkt)
+            meta["sha256"] = packet_sha256(envelope)
+            meta["textures"] = sum(1 for e in entries if e.get("texture"))
+        else:
+            self.clear_mesh_packet(username)
+        g = self.load(username)
+        if g is not None:
+            if entries:
+                g["mesh_packet"] = meta
+            else:
+                g.pop("mesh_packet", None)
+            self.save(username, g)
+        return meta
+
+    def clear_mesh_packet(self, username: str) -> None:
+        try:
+            self.mesh_path(username).unlink()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            pass
+
+    def _load_packet_entries(self, username: str) -> list[dict]:
+        pkt = self.mesh_path(username)
+        if not pkt.exists():
+            return []
+        env = json.loads(pkt.read_text())
+        obj = self._cipher().decrypt(env, aad=username.encode())
+        if not isinstance(obj, dict):
+            return []
+        out: list[dict] = []
+        raw_entries = obj.get("entries")
+        if isinstance(raw_entries, list):
+            for e in raw_entries:
+                if not isinstance(e, dict):
+                    continue
+                try:
+                    arr = np.asarray(e.get("mesh"), dtype=np.float32)
+                except Exception:
+                    continue
+                if arr.size != 468 * 3 or not np.all(np.isfinite(arr)):
+                    continue
+                tex = e.get("texture") if isinstance(e.get("texture"), list) else []
+                out.append({"mesh": arr.reshape(-1).round(5).tolist(), "texture": tex})
+        else:
+            # Backwards compatibility: older packet stored only {"meshes": [...]}.
+            for item in obj.get("meshes") or []:
+                try:
+                    arr = np.asarray(item, dtype=np.float32)
+                except Exception:
+                    continue
+                if arr.size == 468 * 3 and np.all(np.isfinite(arr)):
+                    out.append({"mesh": arr.reshape(-1).round(5).tolist(), "texture": []})
+        return out
+
+    def _load_packet(self, username: str) -> tuple[list[np.ndarray], list[list[float]]]:
+        pkt = self.mesh_path(username)
+        if not pkt.exists():
+            return [], []
+        try:
+            entries = self._load_packet_entries(username)
+        except Exception:
+            return [], []
+        meshes = [np.asarray(e["mesh"], dtype=np.float32).reshape(468, 3) for e in entries]
+        textures = [e.get("texture") or [] for e in entries]
+        return meshes, textures
+
+    def load_mesh_packet(self, username: str) -> list[np.ndarray] | None:
+        if not self.mesh_path(username).exists():
+            return None
+        meshes, _ = self._load_packet(username)
+        return meshes if meshes else None
+
+    def load_texture_packet(self, username: str) -> list[list[float]]:
+        _meshes, textures = self._load_packet(username)
+        return [t for t in textures if t]
+
+    def mesh_metadata(self, username: str) -> dict:
+        try:
+            g = self.load(username) or {}
+        except Exception:
+            return {"present": False, "count": 0}
+        pkt = self.mesh_path(username)
+        meta = g.get("mesh_packet") if isinstance(g.get("mesh_packet"), dict) else {}
+        return {"present": bool(pkt.exists() and meta.get("count")),
+                "count": int(meta.get("count") or 0),
+                "alg": meta.get("alg", "AES-256-GCM") if pkt.exists() else None}
+
+    def geometry_anchor_count(self, username: str) -> int:
+        try:
+            g = self.load(username) or {}
+        except Exception:
+            return 0
+        return sum(1 for a in g.get("anchors", [])
+                   if isinstance(a.get("geometry"), list) and len(a["geometry"]) == 8)
+
     # -- load / save ------------------------------------------------------
     def load(self, username: str) -> dict | None:
         p = self.user_path(username)
@@ -96,6 +246,7 @@ class Gallery:
             p = self.user_path(username)
             if p.exists():
                 p.unlink()
+                self.clear_mesh_packet(username)
                 self.audit({"event": "delete_user", "user": username})
                 return True
             return False

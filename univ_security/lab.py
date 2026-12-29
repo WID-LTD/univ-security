@@ -33,13 +33,24 @@ LOCAL_LOG = LOCAL_LOG_DIR / "light_lab.jsonl"
 
 
 def classify_light(st: dict) -> str:
-    if st.get("mean", 255.0) < 65.0 or st.get("p95", 255.0) < 72.0:
+    mean = float(st.get("mean", 255.0))
+    center = float(st.get("center", 255.0))
+    p95 = float(st.get("p95", 255.0))
+    clipped = float(st.get("clipped", 0.0))
+    if mean < 65.0 or p95 < 72.0:
         return "dark"
-    if (st.get("center", 255.0) < 90.0 and
-            (st.get("clipped", 0.0) > 0.015 or st.get("p95", 0.0) >= 248.0 or
-             (st.get("mean", 0.0) - st.get("center", 0.0)) > 40.0)):
+    # Tiny specular highlights (a lamp, screen edge, glasses glint) are common in
+    # dim/coloured scenes and must not turn the whole scene into "glare". Backlit
+    # needs a genuinely dark face with a much brighter background; glare needs
+    # highlights to dominate a substantial part of the scene.
+    if center < 90.0 and (
+            (mean - center) > 40.0 or
+            (mean > 125.0 and clipped >= 0.05) or
+            (p95 >= 248.0 and clipped >= 0.06)):
         return "backlit"
-    if st.get("clipped", 0.0) > 0.02 or st.get("mean", 0.0) > 215.0 or st.get("p95", 0.0) >= 252.0:
+    if (mean > 210.0 or
+            (p95 >= 250.0 and clipped >= 0.07) or
+            (clipped >= 0.10 and mean >= 105.0)):
         return "glare"
     return "normal"
 
@@ -48,7 +59,8 @@ def is_backlit_raw(raw_st: dict, raw_face: float | None = None, roi_luma: float 
     """True when the subject/face is dark because the background is much brighter."""
     if classify_light(raw_st) == "backlit":
         return True
-    backdrop = (raw_st.get("clipped", 0.0) > 0.015 or raw_st.get("p95", 0.0) >= 248.0 or
+    backdrop = (raw_st.get("clipped", 0.0) >= 0.05 or
+                (raw_st.get("p95", 0.0) >= 248.0 and raw_st.get("clipped", 0.0) >= 0.025) or
                 (raw_st.get("mean", 0.0) - min(raw_face if raw_face is not None else 255.0,
                                                roi_luma if roi_luma is not None else 255.0)) > 38.0)
     if raw_face is not None and raw_face < 95.0 and backdrop:
@@ -299,6 +311,12 @@ class LightLab(QMainWindow):
         b_save = QPushButton("Capture & Save Snapshot"); b_save.setObjectName("primary")
         b_save.clicked.connect(lambda: self.save_snapshot("manual"))
         sbtns.addWidget(b_test); sbtns.addWidget(b_save); srow.addLayout(sbtns)
+        b_burst = QPushButton("Capture 3D Light Burst (brief screen colour/dots)")
+        b_burst.clicked.connect(self.capture_light_burst)
+        srow.addWidget(b_burst)
+        self.lbl_burst = QLabel("")
+        self.lbl_burst.setObjectName("muted"); self.lbl_burst.setWordWrap(True)
+        srow.addWidget(self.lbl_burst)
         self.table = QTableWidget(0, 6)
         self.table.setHorizontalHeaderLabels(["Time", "Label", "Light", "Face", "Clip%", "Rec"])
         self.table.horizontalHeader().setStretchLastSection(True)
@@ -570,12 +588,110 @@ class LightLab(QMainWindow):
         self.last_test = None
         self.status.setText("Camera reset to automatic exposure with neutral brightness/contrast.")
 
-    # ---------------- auto tuning ----------------
-    def _send_profile(self, rec: dict) -> None:
+    def capture_light_burst(self) -> None:
+        """Briefly use the screen as a colour/dot light stage and capture a burst.
+
+        Runs only in this visible Light Lab window (never over the lock screen).
+        The captured neutral frame is scored through the real daemon pipeline so
+        colour normalisation / live mesh support can be tested in dim/coloured light.
+        """
+        if self.cam is None or self.engine is None:
+            self.status.setText("Camera not ready for the 3D light burst.")
+            return
+        from .lightstage import LightStageOverlay, PATTERNS
+        self.timer.stop()
+        overlay = LightStageOverlay(self)
+        captured: dict[str, list] = {}
         try:
-            request({"cmd": "save_light_profile", "profile": rec}, timeout=3)
+            probe = self.cam.read()
+            st = FaceEngine.luma_stats(probe) if probe is not None else {"mean": 120.0}
+            if st.get("mean", 120.0) < 65.0:
+                exp, gain = 220, 6
+            elif st.get("mean", 120.0) > 205.0:
+                exp, gain = 45, 1
+            else:
+                exp, gain = 90, 2
+            self.cam.set_manual(exposure=exp, gain=gain)
+            self.cam.v4l2_set(brightness=0, contrast=0, saturation=64, backlight_compensation=0)
+            overlay.start()
+            overlay.set_pattern("white", process=True)
+            QApplication.processEvents()
+            time.sleep(0.06)
+            self.cam.grab(2)
+            for name, _rgb, _dot in PATTERNS:
+                overlay.set_pattern(name, process=True)
+                QApplication.processEvents()
+                time.sleep(0.07)
+                got = self.cam.grab(2)
+                if got:
+                    captured[name] = got
+        except Exception as exc:
+            self.status.setText(f"3D light burst failed: {exc}")
+        finally:
+            try:
+                overlay.stop()
+            except Exception:
+                pass
+            try:
+                self.cam.set_auto()
+            except Exception:
+                pass
+            self._sync_controls(exposure=157, gain=1, brightness=0, contrast=0)
+            self.sp_exp.setEnabled(True); self.sp_gain.setEnabled(True)
+        # Choose a usable frame: prefer neutral white, then dots, then any colour.
+        best_frame = None
+        best_score = -1.0
+        for name in ("white", "dots", "warm", "green", "red", "blue"):
+            for fr in captured.get(name, [])[:2]:
+                try:
+                    work, dets, _m = self.engine.detect_best(fr, thorough=False)
+                    if not dets:
+                        continue
+                    from .vision import select_primary_face
+                    det = select_primary_face(dets, work.shape[1], work.shape[0])
+                    if det is None:
+                        continue
+                    q = self.engine.face_quality(work, det)
+                    luma = float(q.get("luma", 0.0))
+                    # Prefer well-exposed face frames; penalise clipped/dark extremes.
+                    score = float(det.score) * (1.0 if 40 <= luma <= 235 else 0.25)
+                    if name == "white":
+                        score *= 1.15
+                    if score > best_score:
+                        best_score, best_frame = score, fr
+                except Exception:
+                    continue
+        self.timer.start(70)
+        if best_frame is None:
+            self.lbl_burst.setText(
+                f"3D light burst captured {sum(len(v) for v in captured.values())} frames across "
+                f"{len(captured)} screen patterns, but no usable face was found. Centre your face and retry."
+            )
+            self.status.setText(self.lbl_burst.text())
+            return
+        try:
+            work, dets, _m = self.engine.detect_best(best_frame, thorough=True)
+            from .vision import select_primary_face
+            det = select_primary_face(dets, work.shape[1], work.shape[0]) if dets else None
+            mesh = self.engine.face_mesh(work, det) if det is not None else None
+            mesh_txt = f"{mesh[0].shape[0]} mesh points (score {mesh[2]:.2f})" if mesh is not None else "mesh unavailable"
         except Exception:
-            pass
+            mesh_txt = "mesh unavailable"
+        self.lbl_burst.setText(
+            f"3D light burst: {len(captured)} screen patterns / "
+            f"{sum(len(v) for v in captured.values())} frames captured; live {mesh_txt}; "
+            f"testing recognition on the best neutral-colour frame…"
+        )
+        self.status.setText(self.lbl_burst.text())
+        self.last_test = None
+        self.test_recognition(best_frame)
+
+    # ---------------- auto tuning ----------------
+    def _send_profile(self, rec: dict) -> dict:
+        try:
+            return request({"cmd": "save_light_profile", "profile": rec}, timeout=3)
+        except Exception as exc:
+            return {"ok": False, "status": "error", "message": str(exc)}
 
     def auto_tune(self, start_sun: bool = False) -> None:
         if self.cam is None or self.engine is None:
@@ -691,10 +807,12 @@ class LightLab(QMainWindow):
                         send_rec = dict(rec)
                         if send_rec["label"].startswith("auto-step"):
                             send_rec["label"] = "auto-fixed"
-                        self._send_profile(send_rec)
+                        presp = self._send_profile(send_rec)
                         tag = "backlit" if backlit else cls
                         self.status.setText(f"Light fixed at step {step} ({tag}): exposure={exp} gain={gain} "
-                                            f"brightness={br} contrast={ct}. Profile saved.")
+                                            f"brightness={br} contrast={ct}. "
+                                            + ("Profile saved." if presp.get("ok") else
+                                               f"Profile NOT saved: {presp.get('message', 'rejected')}"))
                     else:
                         self.status.setText("Face not detected yet — centre your face, move closer, or drag a box around your face on the preview and press Fix Light Now again.")
                     break
@@ -708,8 +826,10 @@ class LightLab(QMainWindow):
                     send_rec = dict(last)
                     if send_rec["label"].startswith("auto-step"):
                         send_rec["label"] = "auto-fixed"
-                    self._send_profile(send_rec)
-                    self.status.setText("Light fixed at sensor limits — settings applied and profile saved.")
+                    presp = self._send_profile(send_rec)
+                    self.status.setText("Light fixed at sensor limits — settings applied. "
+                                        + ("Profile saved." if presp.get("ok") else
+                                           f"Profile NOT saved: {presp.get('message', 'rejected')}"))
                 else:
                     self.status.setText("Face not detected — centre your face, move closer, or drag a box around your face on the preview and press Fix Light Now again.")
         finally:
@@ -720,13 +840,14 @@ class LightLab(QMainWindow):
         self.test_recognition()
 
     # ---------------- records ----------------
-    def test_recognition(self) -> None:
+    def test_recognition(self, frame=None) -> None:
         """Score the current camera frame with the real enrolled-face pipeline."""
-        if self.frame is None:
+        frame = self.frame if frame is None else frame
+        if frame is None:
             self.lbl_rec.setText("recognition: no camera frame yet.")
             return
         try:
-            ok, buf = cv2.imencode(".jpg", self.frame, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
+            ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
             if not ok:
                 self.lbl_rec.setText("recognition: could not encode frame.")
                 return
@@ -746,10 +867,17 @@ class LightLab(QMainWindow):
             ftxt = ""
             if fill.get("applied"):
                 ftxt = f" (auto fill ×{fill.get('gain', 1)}, bg −{int(round(fill.get('background_tamed', 0) * 100))}%)"
+            mesh_txt = ""
+            if res.get("mesh_enrolled"):
+                mesh_txt = (f"  ·  3D mesh {res.get('mesh_dist')} (max {res.get('mesh_max')})"
+                            if res.get("mesh_dist") is not None else "  ·  3D mesh: extraction unavailable")
+                if res.get("texture_similarity") is not None:
+                    mesh_txt += f", texture {res.get('texture_similarity')}"
             self.lbl_rec.setText(
                 f"recognition: {verdict}  ·  score {res.get('score')} (need ≥{res.get('threshold')})  ·  "
                 f"liveness {res.get('liveness_real')} (need ≥{res.get('liveness_threshold')})  ·  "
-                f"geometry {res.get('geometry_dist')} (max {res.get('geometry_max')})  ·  "
+                f"geometry {res.get('geometry_dist')} (max {res.get('geometry_max')}){mesh_txt}  ·  "
+                f"view {res.get('best_view', 'raw')} / cast {res.get('color_cast')}  ·  "
                 f"face luma {res.get('face_luma')} (before fill {res.get('raw_face_luma')}){ftxt}"
                 + ("" if good else f"  — {res.get('message')}")
             )
@@ -801,7 +929,7 @@ class LightLab(QMainWindow):
             }
         return rec
 
-    def _append_record(self, rec: dict, send: bool = True) -> None:
+    def _append_record(self, rec: dict, send: bool = True) -> dict | None:
         self.snapshots.append(rec)
         try:
             LOCAL_LOG_DIR.mkdir(parents=True, exist_ok=True)
@@ -809,11 +937,7 @@ class LightLab(QMainWindow):
                 f.write(json.dumps(rec, separators=(",", ":")) + "\n")
         except Exception:
             pass
-        if send:
-            try:
-                request({"cmd": "save_light_profile", "profile": rec}, timeout=3)
-            except Exception:
-                pass
+        resp = self._send_profile(rec) if send else None
         row = self.table.rowCount()
         self.table.insertRow(row)
         rc = rec.get("recognition")
@@ -831,11 +955,14 @@ class LightLab(QMainWindow):
         for c, v in enumerate(vals):
             self.table.setItem(row, c, QTableWidgetItem(v))
         self.table.scrollToBottom()
+        return resp
 
     def save_snapshot(self, label: str) -> None:
         if self.last_test is None or (time.time() - self.last_test_ts) > 8.0:
             self.test_recognition()
-        rec = self._make_record(label)
+        # Pass real metering values: previously face_luma defaulted to None here,
+        # so the engine rejected every saved profile even though the JPEG saved.
+        rec = self._make_record(label, self.stats, self.face_luma)
         snap_path = None
         if self.frame is not None:
             try:
@@ -848,7 +975,7 @@ class LightLab(QMainWindow):
             except Exception:
                 snap_path = None
         rec["snapshot_path"] = str(snap_path) if snap_path else None
-        self._append_record(rec, send=True)
+        presp = self._append_record(rec, send=True)
         rc = rec.get("recognition")
         if rc and rc.get("face_found"):
             rtxt = f"recognition {'MATCH' if rc.get('verified') else 'NO MATCH'} ({rc.get('score')})"
@@ -856,9 +983,14 @@ class LightLab(QMainWindow):
             rtxt = "recognition: NO FACE DETECTED"
         else:
             rtxt = "recognition: untested"
-        img_txt = f" Snapshot image: {snap_path}" if snap_path else ""
+        img_txt = f" Snapshot image: {snap_path}" if snap_path else " (no snapshot image)"
+        if presp is not None and presp.get("ok"):
+            prof_txt = f"Light profile saved to engine (total {presp.get('saved', '?')})."
+        else:
+            prof_txt = "Light profile NOT saved to engine: " + str((presp or {}).get("message", "daemon unavailable"))
         self.status.setText(f"Saved '{rec['label']}' at {rec['timestamp']} — light={rec['light_class']}, "
-                            f"exposure={rec['exposure']}, gain={rec['gain']}, {rtxt}.{img_txt} Sent to engine light-profile store.")
+                            f"face_luma={rec.get('face_luma')}, exposure={rec['exposure']}, gain={rec['gain']}, "
+                            f"{rtxt}.{img_txt} {prof_txt}")
 
     def _export(self) -> None:
         path = LOCAL_LOG_DIR / f"light_lab_export_{int(time.time())}.jsonl"

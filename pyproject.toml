@@ -12,6 +12,7 @@ dependencies = [
   "opencv-python-headless",
   "onnxruntime",
   "pillow",
+  "cryptography",
 ]
 
 [project.scripts]

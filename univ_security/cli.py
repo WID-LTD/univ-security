@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 
 from . import APP_NAME, __version__
-from .config import MODELS_DIR, SOCKET_PATH, DATA_DIR, GALLERY_DIR
+from .config import MODELS_DIR, SOCKET_PATH, DATA_DIR, GALLERY_DIR, RUN_DIR, EMERGENCY_RUN_MARKER
 
 
 def request(payload: dict, timeout: float = 30.0, socket_path: Path | None = None) -> dict:
@@ -64,14 +64,14 @@ def cmd_doctor(args) -> None:
     ok = True
     print(f"== {APP_NAME} doctor ==")
     # models
-    for name in ("yunet.onnx", "arcface_mbf.onnx", "minifasnet_v2.onnx"):
+    for name in ("yunet.onnx", "arcface_mbf.onnx", "minifasnet_v2.onnx", "face_mesh.onnx"):
         p = Path(MODELS_DIR) / name
         state = "OK" if p.exists() and p.stat().st_size > 10000 else "MISSING"
         if state != "OK":
             ok = False
         print(f"model {name:20s} {state} {p}")
     # python deps
-    for mod in ("cv2", "onnxruntime", "numpy"):
+    for mod in ("cv2", "onnxruntime", "numpy", "cryptography"):
         try:
             m = __import__(mod)
             print(f"python {mod:20s} OK {getattr(m, '__version__', '')}")
@@ -111,6 +111,9 @@ def cmd_doctor(args) -> None:
         print(f"file {p:38s} {'OK' if Path(p).exists() else 'missing'}")
     if Path("/etc/pam.d/plasmalogin").exists():
         print("warning: /etc/pam.d/plasmalogin override exists; boot login may run biometrics before password")
+    disabled_marker = EMERGENCY_RUN_MARKER
+    if disabled_marker.exists() or (RUN_DIR / "disabled").exists() or (DATA_DIR / "EMERGENCY_OFF").exists():
+        print("EMERGENCY OFF marker present — biometrics disabled, password-only mode active")
     kcfg = Path.home() / ".config/kscreenlockerrc"
     if kcfg.exists():
         txt = kcfg.read_text(errors="ignore")
@@ -183,8 +186,38 @@ def cmd_face_status(args) -> None:
         sys.exit(0)
     conds = res.get("conditions", {})
     ct = ", ".join(f"{k}×{v}" for k, v in sorted(conds.items()))
+    mesh = res.get("mesh") or {}
+    mesh_txt = (f"{mesh.get('count', 0)} encrypted 3D meshes + dense texture packet"
+                if mesh.get("present") else "NO 3D mesh packet")
+    geom_txt = (f"geometry guard on ({res.get('geometry_anchors', 0)} anchors)"
+                if res.get("geometry_guard") else "NO geometry guard")
     print(f"Facial Scan: enrolled — {res.get('anchors', 0)} anchors ({ct}); "
           f"adaptive memory {res.get('adaptive', 0)}/{res.get('max_adaptive', 0)}")
+    print(f"3D/lighting: {mesh_txt}; {geom_txt}; raw+relit+colour-normalised views; "
+          f"mesh max distance {res.get('mesh_max_dist')}")
+    if not (mesh.get("present") and res.get("geometry_guard")):
+        print("NOTE: re-enroll Facial Scan in Settings (or `sudo univ-security enroll`) "
+              "to activate the dense 3D mesh/geometry guard for this account.")
+
+
+def cmd_emergency_off(args) -> None:
+    from .emergency import emergency_off
+    try:
+        res = emergency_off(args.reason or "manual emergency off")
+    except Exception as exc:
+        print(f"emergency-off failed: {exc}", file=sys.stderr)
+        sys.exit(1)
+    _print_result(res)
+
+
+def cmd_emergency_on(args) -> None:
+    from .emergency import emergency_on
+    try:
+        res = emergency_on()
+    except Exception as exc:
+        print(f"emergency-on failed: {exc}", file=sys.stderr)
+        sys.exit(1)
+    _print_result(res)
 
 
 def cmd_fingerprint(args) -> None:
@@ -256,6 +289,13 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("face-status", help="show Facial Scan enrollment status for a user")
     s.add_argument("--user", default=os.environ.get("USER", ""))
     s.set_defaults(func=cmd_face_status)
+
+    s = sub.add_parser("emergency-off", help="immediately disable biometrics; password-only mode (root)")
+    s.add_argument("--reason", default="")
+    s.set_defaults(func=cmd_emergency_off)
+
+    s = sub.add_parser("emergency-on", help="re-enable biometrics after emergency-off (root)")
+    s.set_defaults(func=cmd_emergency_on)
 
     s = sub.add_parser("fingerprint", help="Print Scan (fprintd) tools")
     fp = s.add_subparsers(dest="fp_cmd", required=True)
