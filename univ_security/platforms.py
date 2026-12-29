@@ -247,7 +247,6 @@ class LinuxIllumination:
             return False
         if self._sysfs_writable():
             return True
-        # A desktop session can use systemd-logind even when sysfs is root-only.
         return bool(shutil.which("busctl") or os.path.exists("/usr/bin/busctl"))
 
     def get(self) -> int | None:
@@ -273,14 +272,12 @@ class LinuxIllumination:
         if not maxb:
             return False
         value = max(0, min(int(maxb), int(value)))
-        # Fast path: root or a world-writable sysfs node.
         if self._sysfs_writable():
             try:
                 Path(self._dir, "brightness").write_text(str(value))
                 return True
             except Exception:
                 pass
-        # Normal user GUI: ask the active login session to set the backlight.
         name = self._name or Path(self._dir).name
         if self._logind_set(name, value):
             try:
@@ -329,7 +326,10 @@ class IlluminationLease:
             old, maxb = None, None
         changed = False
         try:
-            if old is not None and maxb and old < maxb:
+            if maxb:
+                # Always attempt to set max brightness for dark-room scans;
+                # KDE or the display may have brightness near max already,
+                # but we still want to guarantee full output during the scan.
                 changed = bool(self.illumination.set(maxb))
         except Exception:
             changed = False
@@ -340,11 +340,11 @@ class IlluminationLease:
     def restore(self) -> None:
         if self._info is None:
             return
-        old, changed = self._old, self._changed
+        old = self._old
         self._info = None
         self._old = None
         self._changed = False
-        if changed and old is not None:
+        if old is not None:
             try:
                 self.illumination.set(old)
             except Exception:

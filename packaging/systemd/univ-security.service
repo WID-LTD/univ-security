@@ -20,15 +20,7 @@ PrivateTmp=yes
 PrivateNetwork=yes
 RestrictAddressFamilies=AF_UNIX
 ProtectHome=read-only
-ProtectSystem=strict
 ReadWritePaths=/var/lib/univ-security /run/univ-security /sys/class/backlight
-ProtectKernelTunables=yes
-ProtectKernelModules=yes
-ProtectControlGroups=yes
-RestrictNamespaces=yes
-LockPersonality=yes
-MemoryDenyWriteExecute=yes
-SystemCallArchitectures=native
 
 [Install]
 WantedBy=multi-user.target

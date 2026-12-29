@@ -31,6 +31,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <pwd.h>
 
 #define DEFAULT_SOCKET "/run/univ-security/daemon.sock"
 #define DEFAULT_TIMEOUT_MS 2800
@@ -134,13 +135,32 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, cons
     pam_info(pamh, "Facial Scan is scanning…");
 
     /* Illuminate the lock screen with a white border light so the face is
-       visible even in a dark room.  Runs in the user's graphical session. */
-    light_pid = fork();
-    if (light_pid == 0) {
-        /* Child: exec the overlay and run until killed by the parent. */
-        execl("/usr/local/bin/univ-security-lockscreen-light",
-              "univ-security-lockscreen-light", "on", (char *)NULL);
-        _exit(127);
+       visible even in a dark room.  Runs in the user's graphical session
+       (not as root, so it can connect to their Wayland/X11 display). */
+    {
+        struct passwd *pw = getpwnam(user);
+        uid_t target_uid = pw ? pw->pw_uid : (uid_t)-1;
+        gid_t target_gid = pw ? pw->pw_gid : (gid_t)-1;
+        char runtime_dir[64];
+        snprintf(runtime_dir, sizeof(runtime_dir), "/run/user/%u",
+                 target_uid != (uid_t)-1 ? (unsigned int)target_uid : 0u);
+
+        light_pid = fork();
+        if (light_pid == 0) {
+            /* Child: switch to the target user so the overlay can connect
+               to their Wayland/X11 session. */
+            if (target_uid != (uid_t)-1) {
+                setgid(target_gid);
+                setuid(target_uid);
+            }
+            setenv("XDG_RUNTIME_DIR", runtime_dir, 1);
+            setenv("XDG_CURRENT_DESKTOP", "KDE", 1);
+            setenv("DISPLAY", ":0", 1);
+            setenv("WAYLAND_DISPLAY", "wayland-0", 1);
+            execl("/usr/local/bin/univ-security-lockscreen-light",
+                  "univ-security-lockscreen-light", "on", (char *)NULL);
+            _exit(127);
+        }
     }
 
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
