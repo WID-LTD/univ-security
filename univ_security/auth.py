@@ -10,6 +10,7 @@ import numpy as np
 from .capture import capture_frames, enroll_capture
 from .config import Policy
 from .gallery import Gallery, GalleryError
+from .light_edit import apply_local_edits
 from .platforms import Camera, get_illumination
 from .vision import FaceEngine, cosine, geometry_distance, landmark_geometry, select_primary_face
 
@@ -222,29 +223,58 @@ class AuthEngine:
                                 best_fail = "timeout"
                             break
                         t_inf = time.monotonic()
+                        work_frame = frame
                         try:
-                            dets = self.engine.detect(frame)
+                            dets = self.engine.detect(work_frame)
                         except Exception:
                             continue
+                        # Dark / backlit frames: gamma-lift once to find the face position.
+                        if not dets and mode in ("backlit", "dark"):
+                            try:
+                                bright = np.clip(255.0 * np.power(work_frame.astype(np.float32) / 255.0, 0.55),
+                                                 0, 255).astype(np.uint8)
+                                dets = self.engine.detect(bright)
+                                if dets:
+                                    work_frame = bright
+                            except Exception:
+                                dets = []
                         if not dets:
                             continue
-                        det = select_primary_face(dets, frame.shape[1], frame.shape[0])
+                        det = select_primary_face(dets, work_frame.shape[1], work_frame.shape[0])
                         if det is None:
                             continue
-                        q = self.engine.face_quality(frame, det)
+                        q = self.engine.face_quality(work_frame, det)
                         if q["size"] < self.policy.min_face_px:
                             continue
-                        min_sharp = 3.0 if mode == "dark" else 6.0
+                        min_sharp = 3.0 if mode in ("dark", "backlit") else 6.0
                         if q["sharpness"] < min_sharp:
                             continue
-                        if q["luma"] < 12.0:
+                        if q["luma"] < 12.0 and mode != "backlit":
                             saw_noisy_dark = True
                             continue
                         saw_face = True
+                        # Virtual fill light: detect the face position, then brighten a
+                        # feathered region around it so backlit/shaded faces become usable.
+                        relit = False
+                        if q["luma"] < 85.0:
+                            try:
+                                lift = min(2.4, 105.0 / max(q["luma"], 18.0))
+                                fh, fw = work_frame.shape[:2]
+                                strength = float(np.clip(55.0 * np.log2(lift), 0.0, 100.0))
+                                work_frame = apply_local_edits(work_frame, [{
+                                    "x": (det.x + det.w / 2.0) / fw,
+                                    "y": (det.y + det.h / 2.0) / fh,
+                                    "radius": max(0.16, min(0.42, det.w / float(min(fw, fh)) * 0.75)),
+                                    "strength": strength,
+                                }])
+                                q = self.engine.face_quality(work_frame, det)
+                                relit = True
+                            except Exception:
+                                pass
                         try:
-                            aligned = self.engine.align(frame, det.landmarks)
+                            aligned = self.engine.align(work_frame, det.landmarks)
                             emb = self.engine.embed(aligned)
-                            probs = self.engine.liveness_probs(frame, (det.x, det.y, det.w, det.h))
+                            probs = self.engine.liveness_probs(work_frame, (det.x, det.y, det.w, det.h))
                             geom = landmark_geometry(det.landmarks)
                         except Exception:
                             continue
@@ -265,6 +295,7 @@ class AuthEngine:
                                 "best_source": m.get("source"),
                                 "best_condition": m.get("condition"),
                                 "geometry_dist": None if geom_dist is None else round(geom_dist, 4),
+                                "virtual_fill": relit,
                                 "liveness": {"print": round(float(probs[0]), 4),
                                              "real": round(real, 4),
                                              "replay": round(float(probs[2]), 4)},

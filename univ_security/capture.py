@@ -84,6 +84,49 @@ def capture_frames(cam: Camera, illum, deadline: float, user: str | None = None,
                 if edits:
                     frames = [apply_local_edits(f, edits) for f in frames]
                 res.frames = frames
+        elif st["center"] < 72.0 and (st["clipped"] > 0.02 or st["p95"] >= 252.0 or (st["mean"] - st["center"]) > 45.0):
+            # Backlit subject: bright window/behind-light makes the face dark.
+            # Meter on the centre (the person) instead of the bright background and
+            # raise exposure until the face region is usable; the background is
+            # allowed to clip.  This is real photons from the face, not invented light.
+            res.mode = "backlit"
+            frames: list[np.ndarray] = []
+            exp, gain = 80, 2
+            for _ in range(5):
+                if time.monotonic() >= deadline - 0.15:
+                    break
+                cam.set_manual(exposure=exp, gain=gain)
+                cam.v4l2_set(brightness=0, contrast=0, saturation=64, backlight_compensation=0)
+                cam.grab(2, deadline)
+                got = cam.grab(2, deadline)
+                if not got:
+                    break
+                frames.extend(got)
+                fr = got[-1]
+                gray = cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY)
+                h, w = gray.shape[:2]
+                c = gray[int(h * 0.18):int(h * 0.88), int(w * 0.18):int(w * 0.82)]
+                luma = float(c.mean()) if c.size else float(gray.mean())
+                clip = float((c >= 250).mean()) if c.size else 0.0
+                if 78.0 <= luma <= 195.0 and clip < 0.05:
+                    if time.monotonic() < deadline - 0.12:
+                        frames.extend(cam.grab(2, deadline))
+                    break
+                if luma < 78.0:
+                    if exp < 420:
+                        exp = min(625, max(exp + 12, int(exp * 1.8)))
+                    elif gain < 8:
+                        gain += 1
+                    else:
+                        break
+                else:
+                    if exp > 9:
+                        exp = max(9, int(exp / 1.8))
+                    elif gain > 1:
+                        gain -= 1
+                    else:
+                        break
+            res.frames = frames
         elif st["clipped"] > 0.02 or st["mean"] > 215.0 or st["p95"] >= 252.0:
             res.mode = "glare"
             tuned = next((p for p in profiles if p.get("light_class") == "glare"), None)
