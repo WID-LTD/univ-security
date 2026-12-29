@@ -1,6 +1,7 @@
 """UNIV SECURITY facial authentication daemon (Unix socket, root)."""
 from __future__ import annotations
 
+import base64
 import json
 import os
 import pwd
@@ -295,6 +296,67 @@ class AuthServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
                 return {"ok": True, "policy": pol}
             except Exception as exc:
                 return {"ok": False, "status": "error", "message": str(exc)}
+        if cmd == "test_frame":
+            # Light Lab: score one JPEG frame with the real recognition pipeline
+            # without opening the camera (advanced: no adaptive update, no rate limit).
+            user = str(req.get("user", ""))
+            target_uid = _user_uid(user)
+            if not (uid == 0 or (target_uid is not None and uid == target_uid) or peer in GREETER_USERS):
+                return {"ok": False, "status": "forbidden", "message": "not authorized"}
+            import cv2
+            import numpy as np
+            from .vision import landmark_geometry, select_primary_face
+            b64 = req.get("image_b64")
+            if not isinstance(b64, str) or len(b64) > 3_000_000:
+                return {"ok": False, "status": "bad_request", "message": "image_b64 required"}
+            try:
+                raw = base64.b64decode(b64.split(",")[-1], validate=False)
+                arr = np.frombuffer(raw, dtype=np.uint8)
+                frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+            except Exception as exc:
+                return {"ok": False, "status": "bad_request", "message": f"bad image: {exc}"}
+            if frame is None:
+                return {"ok": False, "status": "bad_request", "message": "could not decode image"}
+            try:
+                gallery = st.gallery.load(user)
+            except Exception:
+                gallery = None
+            if not gallery or not gallery.get("anchors"):
+                return {"ok": True, "face_found": False, "status": "not_enrolled",
+                        "message": "Facial Scan is not enrolled for this account."}
+            dets = st.engine.detect(frame)
+            det = select_primary_face(dets, frame.shape[1], frame.shape[0]) if dets else None
+            if det is None:
+                return {"ok": True, "face_found": False, "status": "no_face",
+                        "message": "No usable face detected at the current settings (too dark, too bright, off-centre or too far/close).",
+                        "raw_faces": len(dets)}
+            q = st.engine.face_quality(frame, det)
+            aligned = st.engine.align(frame, det.landmarks)
+            emb = st.engine.embed(aligned)
+            probs = st.engine.liveness_probs(frame, (det.x, det.y, det.w, det.h))
+            real = float(probs[1])
+            geom = landmark_geometry(det.landmarks)
+            geom_dist = st.gallery.geometry_distance(gallery, geom)
+            m = st.gallery.match(gallery, emb)
+            geom_ok = geom_dist is None or geom_dist <= st.policy.geometry_max_dist
+            verified = (m["sim"] >= st.policy.match_threshold and
+                        real >= st.policy.liveness_threshold and geom_ok)
+            return {
+                "ok": True, "face_found": True, "verified": bool(verified),
+                "score": round(float(m["sim"]), 4),
+                "threshold": st.policy.match_threshold,
+                "anchor_max": round(float(m["anchor_max"]), 4),
+                "geometry_dist": None if geom_dist is None else round(float(geom_dist), 4),
+                "geometry_max": st.policy.geometry_max_dist,
+                "face_luma": round(float(q.get("luma", 0)), 1),
+                "face_size": int(q.get("size", 0)),
+                "liveness_real": round(real, 4),
+                "liveness_threshold": st.policy.liveness_threshold,
+                "status": "match" if verified else "no_match",
+                "message": "Recognition verified" if verified else (
+                    "Geometry mismatch" if not geom_ok else (
+                        "Liveness failed" if real < st.policy.liveness_threshold else "Embedding similarity below threshold")),
+            }
         if cmd == "save_light_profile":
             prof = req.get("profile")
             if not isinstance(prof, dict):

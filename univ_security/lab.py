@@ -1,6 +1,7 @@
 """UNIV SECURITY — Light Lab: visual sunlight/exposure engineer & scenario recorder."""
 from __future__ import annotations
 
+import base64
 import getpass
 import json
 import sys
@@ -130,6 +131,8 @@ class LightLab(QMainWindow):
         self.face_size = 0
         self.det_count = 0
         self.snapshots: list[dict] = []
+        self.last_test: dict | None = None
+        self.last_test_ts = 0.0
         self._build_ui()
         QTimer.singleShot(100, self._init_camera)
 
@@ -168,6 +171,10 @@ class LightLab(QMainWindow):
             meter.addWidget(w)
         meter.addStretch(1)
         left.addLayout(meter)
+        self.lbl_rec = QLabel("recognition: not tested — tune the light, then click “Test Recognition Now”.")
+        self.lbl_rec.setWordWrap(True)
+        self.lbl_rec.setStyleSheet(f"background:{CARD2}; border:1px solid {BORDER}; border-radius:8px; padding:7px 10px; color:{MUTED}; font-weight:600;")
+        left.addWidget(self.lbl_rec)
         self.status = QLabel("Manual mode: Auto (camera controls).")
         self.status.setObjectName("muted"); self.status.setWordWrap(True)
         left.addWidget(self.status)
@@ -235,13 +242,15 @@ class LightLab(QMainWindow):
         nrow.addWidget(QLabel("Scenario label")); self.ed_label = QLineEdit(); self.ed_label.setPlaceholderText("e.g. sunlight window 2pm")
         nrow.addWidget(self.ed_label, 1); srow.addLayout(nrow)
         sbtns = QHBoxLayout()
+        b_test = QPushButton("Test Recognition Now")
+        b_test.clicked.connect(self.test_recognition)
         b_save = QPushButton("Capture & Save Snapshot"); b_save.setObjectName("primary")
         b_save.clicked.connect(lambda: self.save_snapshot("manual"))
         b_exp = QPushButton("Export JSONL")
         b_exp.clicked.connect(self._export)
-        sbtns.addWidget(b_save); sbtns.addWidget(b_exp); srow.addLayout(sbtns)
-        self.table = QTableWidget(0, 9)
-        self.table.setHorizontalHeaderLabels(["Time", "Label", "Light", "Face", "Mean", "Clip%", "Exp", "Gain", "Br"])
+        sbtns.addWidget(b_test); sbtns.addWidget(b_save); sbtns.addWidget(b_exp); srow.addLayout(sbtns)
+        self.table = QTableWidget(0, 10)
+        self.table.setHorizontalHeaderLabels(["Time", "Label", "Light", "Face", "Mean", "Clip%", "Exp", "Gain", "Br", "Rec"])
         self.table.horizontalHeader().setStretchLastSection(True)
         self.table.verticalHeader().setVisible(False)
         self.table.setMinimumHeight(180)
@@ -519,8 +528,44 @@ class LightLab(QMainWindow):
             for b in (self.btn_tune, self.btn_sun, self.btn_apply, self.btn_auto):
                 b.setEnabled(True)
             self.sp_exp.setEnabled(False); self.sp_gain.setEnabled(False)
+        # Immediately score the tuned settings against the enrolled face.
+        self.test_recognition()
 
     # ---------------- records ----------------
+    def test_recognition(self) -> None:
+        """Score the current camera frame with the real enrolled-face pipeline."""
+        if self.frame is None:
+            self.lbl_rec.setText("recognition: no camera frame yet.")
+            return
+        try:
+            ok, buf = cv2.imencode(".jpg", self.frame, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
+            if not ok:
+                self.lbl_rec.setText("recognition: could not encode frame.")
+                return
+            res = request({"cmd": "test_frame", "user": self.user,
+                           "image_b64": base64.b64encode(buf.tobytes()).decode()}, timeout=6)
+        except Exception as exc:
+            self.lbl_rec.setText(f"recognition: daemon unavailable ({exc})")
+            self.last_test = None
+            return
+        self.last_test = res
+        self.last_test_ts = time.time()
+        if res.get("ok") and res.get("face_found"):
+            good = bool(res.get("verified"))
+            col = GREEN if good else RED
+            verdict = "MATCH ✓" if good else "NO MATCH ✗"
+            self.lbl_rec.setText(
+                f"recognition: {verdict}  ·  score {res.get('score')} (need ≥{res.get('threshold')})  ·  "
+                f"liveness {res.get('liveness_real')} (need ≥{res.get('liveness_threshold')})  ·  "
+                f"geometry {res.get('geometry_dist')} (max {res.get('geometry_max')})  ·  face luma {res.get('face_luma')}"
+                + ("" if good else f"  — {res.get('message')}")
+            )
+            self.lbl_rec.setStyleSheet(f"background:{CARD2}; border:1px solid {col}; border-radius:8px; padding:7px 10px; color:{col}; font-weight:700;")
+        else:
+            msg = res.get("message") or "No usable face detected"
+            self.lbl_rec.setText(f"recognition: NO FACE — {msg}  (lower exposure if washed out, raise it if too dark, centre & move to arm's length)")
+            self.lbl_rec.setStyleSheet(f"background:{CARD2}; border:1px solid {AMBER}; border-radius:8px; padding:7px 10px; color:{AMBER}; font-weight:700;")
+
     def _make_record(self, label: str, st: dict | None = None, face_luma: float | None = None,
                      exp: int | None = None, gain: int | None = None, br: int | None = None,
                      ct: int | None = None, cls: str | None = None) -> dict:
@@ -529,7 +574,7 @@ class LightLab(QMainWindow):
         roi = self.preview.roi
         if roi:
             cls_stats["mean"] = st.get("center", st.get("mean", 0))
-        return {
+        rec = {
             "timestamp": datetime.now().astimezone().isoformat(timespec="seconds"),
             "epoch": time.time(),
             "user": self.user,
@@ -547,6 +592,17 @@ class LightLab(QMainWindow):
             "brightness": int(self.sp_bright.value() if br is None else br),
             "contrast": int(self.sp_contrast.value() if ct is None else ct),
         }
+        if self.last_test is not None and (time.time() - self.last_test_ts) < 8.0:
+            t = self.last_test
+            rec["recognition"] = {
+                "face_found": bool(t.get("face_found")),
+                "verified": bool(t.get("verified")) if t.get("face_found") else False,
+                "score": t.get("score"), "threshold": t.get("threshold"),
+                "liveness_real": t.get("liveness_real"), "liveness_threshold": t.get("liveness_threshold"),
+                "geometry_dist": t.get("geometry_dist"), "geometry_max": t.get("geometry_max"),
+                "message": t.get("message"),
+            }
+        return rec
 
     def _append_record(self, rec: dict, send: bool = True) -> None:
         self.snapshots.append(rec)
@@ -563,19 +619,37 @@ class LightLab(QMainWindow):
                 pass
         row = self.table.rowCount()
         self.table.insertRow(row)
+        rc = rec.get("recognition")
+        if not rc:
+            rec_txt = "—"
+        elif not rc.get("face_found"):
+            rec_txt = "no face"
+        elif rc.get("verified"):
+            rec_txt = f"✓ {rc.get('score')}"
+        else:
+            rec_txt = f"✗ {rc.get('score')}"
         vals = [rec["timestamp"][11:19], rec["label"][:18], rec["light_class"],
                 "—" if rec["face_luma"] is None else f"{rec['face_luma']:.0f}",
                 f"{rec['mean']:.0f}", f"{rec['clipped']*100:.1f}",
-                str(rec["exposure"]), str(rec["gain"]), str(rec["brightness"])]
+                str(rec["exposure"]), str(rec["gain"]), str(rec["brightness"]), rec_txt]
         for c, v in enumerate(vals):
             self.table.setItem(row, c, QTableWidgetItem(v))
         self.table.scrollToBottom()
 
     def save_snapshot(self, label: str) -> None:
+        if self.last_test is None or (time.time() - self.last_test_ts) > 8.0:
+            self.test_recognition()
         rec = self._make_record(label)
         self._append_record(rec, send=True)
-        self.status.setText(f"Saved scenario '{rec['label']}' at {rec['timestamp']} (light={rec['light_class']}, "
-                            f"exposure={rec['exposure']}, gain={rec['gain']}). Sent to engine light-profile store.")
+        rc = rec.get("recognition")
+        if rc and rc.get("face_found"):
+            rtxt = f"recognition {'MATCH' if rc.get('verified') else 'NO MATCH'} ({rc.get('score')})"
+        elif rc:
+            rtxt = "recognition: NO FACE DETECTED"
+        else:
+            rtxt = "recognition: untested"
+        self.status.setText(f"Saved '{rec['label']}' at {rec['timestamp']} — light={rec['light_class']}, "
+                            f"exposure={rec['exposure']}, gain={rec['gain']}, {rtxt}. Sent to engine light-profile store.")
 
     def _export(self) -> None:
         path = LOCAL_LOG_DIR / f"light_lab_export_{int(time.time())}.jsonl"
