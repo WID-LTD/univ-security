@@ -428,7 +428,8 @@ class CameraPreview(QWidget):
                     p.setPen(QPen(QColor(15, 18, 28, 235), 2.4))
                     for e in ex:
                         p.drawRoundedRect(QRectF(e.x() - lens_w / 2, e.y() - lens_h / 2, lens_w, lens_h), 6, 6)
-                    p.drawLine(ex[0].x() + lens_w / 2, ex[0].y(), ex[1].x() - lens_w / 2, ex[1].y())
+                    p.drawLine(QPointF(ex[0].x() + lens_w / 2, ex[0].y()),
+                               QPointF(ex[1].x() - lens_w / 2, ex[1].y()))
                     # lens glare streaks
                     p.setPen(QPen(QColor(255, 255, 255, 110), 1.6))
                     for e in ex:
