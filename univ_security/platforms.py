@@ -35,19 +35,25 @@ def platform_name() -> str:
 # Camera discovery / capture
 # ---------------------------------------------------------------------------
 
+_CAMERA_CACHE: str | None = None
+
+
 def _linux_find_camera() -> str | None:
-    """Pick the built-in laptop camera, never virtual loopback cameras."""
+    """Pick the built-in laptop camera quickly from sysfs, never virtual loopback cameras."""
+    global _CAMERA_CACHE
+    if _CAMERA_CACHE:
+        return _CAMERA_CACHE
     override = os.environ.get("UNIV_CAMERA")
     if override:
+        _CAMERA_CACHE = override
         return override
-    best = None
+    best = None  # (score, dev)
     for name_file in sorted(glob.glob("/sys/class/video4linux/video*/name")):
         try:
             name = Path(name_file).read_text(errors="ignore").strip()
         except OSError:
             continue
         dev = "/dev/" + Path(name_file).parent.name
-        # avoid metadata nodes (v4l-subdev / second node without capture)
         if not os.path.exists(dev):
             continue
         low = name.lower()
@@ -58,20 +64,10 @@ def _linux_find_camera() -> str | None:
             score += 100
         if "uvc" in low or "camera" in low or "webcam" in low:
             score += 10
-        # prefer node 0/1 capture device; metadata nodes are usually named without capture
-        try:
-            cap = cv2.VideoCapture(dev, cv2.CAP_V4L2)
-            if not cap.isOpened():
-                continue
-            ok, _ = cap.read()
-            cap.release()
-            if not ok:
-                continue
-        except Exception:
-            continue
         if score and (best is None or score > best[0]):
             best = (score, dev)
-    return best[1] if best else "/dev/video1"
+    _CAMERA_CACHE = best[1] if best else "/dev/video1"
+    return _CAMERA_CACHE
 
 
 def find_camera() -> str | None:

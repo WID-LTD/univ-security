@@ -28,7 +28,8 @@
 #include <string.h>
 
 #define DEFAULT_SOCKET "/run/univ-security/daemon.sock"
-#define DEFAULT_TIMEOUT_MS 2200
+#define DEFAULT_TIMEOUT_MS 2800
+#define KDE_SLOT_TIMEOUT_MS 11000
 #define MAX_REPLY 4096
 
 static void json_escape(const char *in, char *out, size_t outsz) {
@@ -90,7 +91,7 @@ static int write_all(int fd, const char *buf, size_t len) {
 
 PAM_EXTERN int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **argv) {
     const char *sock_path = DEFAULT_SOCKET;
-    int timeout_ms = DEFAULT_TIMEOUT_MS;
+    int timeout_ms = -1;
     (void)flags;
     for (int i = 0; i < argc; i++) {
         if (strncmp(argv[i], "socket=", 7) == 0) sock_path = argv[i] + 7;
@@ -107,6 +108,10 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, cons
     const void *service_item = NULL;
     pam_get_item(pamh, PAM_SERVICE, &service_item);
     const char *service = service_item ? (const char *)service_item : "unknown";
+    if (timeout_ms < 0) {
+        /* KDE noninteractive biometric slots keep retrying internally across the lock. */
+        timeout_ms = (strncmp(service, "kde-", 4) == 0) ? KDE_SLOT_TIMEOUT_MS : DEFAULT_TIMEOUT_MS;
+    }
 
     /* Informational prompt so the greeter registers an active prompt, then a
        hint message so the lock screen shows that Facial Scan is running. */
@@ -173,7 +178,8 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, cons
     if (total == 0) {
         pam_syslog(pamh, LOG_WARNING, "pam_lumenid: empty/timeout daemon reply");
         pam_error(pamh, "Facial Scan timed out. Enter your password.");
-        return PAM_AUTHINFO_UNAVAIL;
+        /* Keep the KDE biometric slot armed instead of retiring it for this lock. */
+        return strncmp(service, "kde-", 4) == 0 ? PAM_AUTH_ERR : PAM_AUTHINFO_UNAVAIL;
     }
 
     int ok = json_get_bool(reply, "ok");

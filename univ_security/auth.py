@@ -133,9 +133,14 @@ class AuthEngine:
     # -- authenticate -----------------------------------------------------
     def authenticate(self, user: str, service: str = "unknown", timeout_ms: int | None = None) -> dict:
         t0 = time.monotonic()
-        max_s = self.policy.attempt_timeout_s
+        is_lock = service.startswith("kde-")
         if timeout_ms:
-            max_s = min(max_s, max(0.4, timeout_ms / 1000.0))
+            if is_lock:
+                max_s = max(0.5, min(12.0, timeout_ms / 1000.0))
+            else:
+                max_s = min(self.policy.attempt_timeout_s, max(0.4, timeout_ms / 1000.0))
+        else:
+            max_s = 8.0 if is_lock else self.policy.attempt_timeout_s
         deadline = t0 + max_s
 
         with self._lock:
@@ -155,114 +160,143 @@ class AuthEngine:
             if user_policy.get("face_enabled") is False:
                 return self._result(user, False, "disabled")
 
-            timings = {}
+            timings: dict = {"cycles": 0, "frames": 0, "capture_ms": 0.0, "infer_ms": 0.0}
+            best_fail = "no_face"
+            liveness_blocked = False
+            max_sim = -1.0
+            best_meta = None
+            saw_face = False
+            saw_noisy_dark = False
+            mode = "normal"
+            infer_ms = 0.0
+
             try:
                 cam = self.camera_factory()
-                with cam:
-                    cap = capture_frames(cam, self.illumination, deadline)
+                cam.open()
             except Exception as exc:
                 self.gallery.audit({"event": "authenticate", "user": user, "service": service,
                                     "ok": False, "status": "camera_error"})
                 return self._result(user, False, "camera_error", detail=str(exc))
 
-            timings["capture_ms"] = round(cap.capture_ms, 1)
-            timings["frames"] = len(cap.frames)
-            if not cap.frames:
-                return self._result(user, False, "no_frame", mode=cap.mode, timings_ms=timings)
+            try:
+                # One-shot for normal services; for KDE lock-screen biometric slots keep
+                # scanning internally (retry cycles) until the budget is spent.
+                while True:
+                    cycle_deadline = deadline if not is_lock else min(deadline, time.monotonic() + 2.2)
+                    try:
+                        cap = capture_frames(cam, self.illumination, cycle_deadline)
+                    except Exception as exc:
+                        if not is_lock:
+                            self.gallery.audit({"event": "authenticate", "user": user,
+                                                "service": service, "ok": False, "status": "camera_error"})
+                            return self._result(user, False, "camera_error", detail=str(exc))
+                        break
+                    timings["cycles"] += 1
+                    timings["capture_ms"] = round(timings["capture_ms"] + cap.capture_ms, 1)
+                    timings["frames"] += len(cap.frames)
+                    if not cap.frames:
+                        if not is_lock:
+                            break
+                        if time.monotonic() >= deadline - 0.15:
+                            break
+                        time.sleep(0.05)
+                        continue
+                    mode = cap.mode
 
-            mode = cap.mode
-            best_fail = "no_face"
-            liveness_blocked = False
-            max_sim = -1.0
-            best_meta = None
-            infer_ms = 0.0
-            saw_face = False
-            saw_noisy_dark = False
-
-            for i, frame in enumerate(cap.frames):
-                if time.monotonic() >= deadline and i > 0:
-                    if best_fail == "no_face":
-                        best_fail = "timeout"
-                    break
-                t_inf = time.monotonic()
-                try:
-                    dets = self.engine.detect(frame)
-                except Exception:
-                    continue
-                if not dets:
-                    continue
-                det = select_primary_face(dets, frame.shape[1], frame.shape[0])
-                if det is None:
-                    continue
-                q = self.engine.face_quality(frame, det)
-                if q["size"] < self.policy.min_face_px:
-                    continue
-                min_sharp = 3.0 if mode == "dark" else 6.0
-                if q["sharpness"] < min_sharp:
-                    continue
-                if q["luma"] < 12.0:
-                    saw_noisy_dark = True
-                    continue
-                saw_face = True
-                try:
-                    aligned = self.engine.align(frame, det.landmarks)
-                    emb = self.engine.embed(aligned)
-                    probs = self.engine.liveness_probs(frame, (det.x, det.y, det.w, det.h))
-                except Exception:
-                    continue
-                infer_ms += (time.monotonic() - t_inf) * 1000.0
-                real = float(probs[1])
-                m = self.gallery.match(gallery, emb)
-                if m["sim"] > max_sim:
-                    max_sim = m["sim"]
-                    best_meta = {
-                        "score": round(m["sim"], 4),
-                        "anchor_max": round(m["anchor_max"], 4),
-                        "adaptive_max": round(m["adaptive_max"], 4),
-                        "best_source": m.get("source"),
-                        "best_condition": m.get("condition"),
-                        "liveness": {"print": round(float(probs[0]), 4),
-                                     "real": round(real, 4),
-                                     "replay": round(float(probs[2]), 4)},
-                        "face_size": q["size"], "sharpness": round(q["sharpness"], 1),
-                    }
-                if m["sim"] >= self.policy.match_threshold:
-                    if real >= self.policy.liveness_threshold:
-                        adapt_reason = "not_attempted"
+                    for i, frame in enumerate(cap.frames):
+                        if time.monotonic() >= deadline and i > 0:
+                            if best_fail == "no_face":
+                                best_fail = "timeout"
+                            break
+                        t_inf = time.monotonic()
                         try:
-                            _, adapt_reason = self.gallery.maybe_adapt(user, gallery, emb, m)
+                            dets = self.engine.detect(frame)
                         except Exception:
-                            adapt_reason = "error"
+                            continue
+                        if not dets:
+                            continue
+                        det = select_primary_face(dets, frame.shape[1], frame.shape[0])
+                        if det is None:
+                            continue
+                        q = self.engine.face_quality(frame, det)
+                        if q["size"] < self.policy.min_face_px:
+                            continue
+                        min_sharp = 3.0 if mode == "dark" else 6.0
+                        if q["sharpness"] < min_sharp:
+                            continue
+                        if q["luma"] < 12.0:
+                            saw_noisy_dark = True
+                            continue
+                        saw_face = True
                         try:
-                            delay_ms = int(user_policy.get("unlock_delay_ms", 0) or 0)
-                        except (TypeError, ValueError):
-                            delay_ms = 0
-                        if delay_ms > 0:
-                            time.sleep(min(delay_ms / 1000.0, max(0.0, deadline - time.monotonic())))
-                        timings["infer_ms"] = round(infer_ms, 1)
-                        timings["total_ms"] = round((time.monotonic() - t0) * 1000.0, 1)
-                        self._clear_failures(user)
-                        out = self._result(
-                            user, True, "verified", mode=mode,
-                            score=round(m["sim"], 4),
-                            anchor_max=round(m["anchor_max"], 4),
-                            adaptive_max=round(m["adaptive_max"], 4),
-                            liveness={"print": round(float(probs[0]), 4),
-                                      "real": round(real, 4),
-                                      "replay": round(float(probs[2]), 4)},
-                            adaptive=adapt_reason, timings_ms=timings,
-                        )
-                        self.gallery.audit({"event": "authenticate", "user": user, "service": service,
-                                            "ok": True, "status": "verified", "mode": mode,
-                                            "score": out["score"], "real": out["liveness"]["real"],
-                                            "adaptive": adapt_reason, "timings_ms": timings})
-                        return out
-                    else:
-                        liveness_blocked = True
-                        best_fail = "liveness_failed"
-                else:
-                    if best_fail in ("no_face", "timeout"):
-                        best_fail = "not_recognized"
+                            aligned = self.engine.align(frame, det.landmarks)
+                            emb = self.engine.embed(aligned)
+                            probs = self.engine.liveness_probs(frame, (det.x, det.y, det.w, det.h))
+                        except Exception:
+                            continue
+                        infer_ms += (time.monotonic() - t_inf) * 1000.0
+                        real = float(probs[1])
+                        m = self.gallery.match(gallery, emb)
+                        if m["sim"] > max_sim:
+                            max_sim = m["sim"]
+                            best_meta = {
+                                "score": round(m["sim"], 4),
+                                "anchor_max": round(m["anchor_max"], 4),
+                                "adaptive_max": round(m["adaptive_max"], 4),
+                                "best_source": m.get("source"),
+                                "best_condition": m.get("condition"),
+                                "liveness": {"print": round(float(probs[0]), 4),
+                                             "real": round(real, 4),
+                                             "replay": round(float(probs[2]), 4)},
+                                "face_size": q["size"], "sharpness": round(q["sharpness"], 1),
+                            }
+                        if m["sim"] >= self.policy.match_threshold:
+                            if real >= self.policy.liveness_threshold:
+                                adapt_reason = "not_attempted"
+                                try:
+                                    _, adapt_reason = self.gallery.maybe_adapt(user, gallery, emb, m)
+                                except Exception:
+                                    adapt_reason = "error"
+                                try:
+                                    delay_ms = int(user_policy.get("unlock_delay_ms", 0) or 0)
+                                except (TypeError, ValueError):
+                                    delay_ms = 0
+                                if delay_ms > 0:
+                                    time.sleep(min(delay_ms / 1000.0, max(0.0, deadline - time.monotonic())))
+                                timings["infer_ms"] = round(infer_ms, 1)
+                                timings["total_ms"] = round((time.monotonic() - t0) * 1000.0, 1)
+                                self._clear_failures(user)
+                                out = self._result(
+                                    user, True, "verified", mode=mode,
+                                    score=round(m["sim"], 4),
+                                    anchor_max=round(m["anchor_max"], 4),
+                                    adaptive_max=round(m["adaptive_max"], 4),
+                                    liveness={"print": round(float(probs[0]), 4),
+                                              "real": round(real, 4),
+                                              "replay": round(float(probs[2]), 4)},
+                                    adaptive=adapt_reason, timings_ms=timings,
+                                )
+                                self.gallery.audit({"event": "authenticate", "user": user,
+                                                    "service": service, "ok": True, "status": "verified",
+                                                    "mode": mode, "score": out["score"],
+                                                    "real": out["liveness"]["real"],
+                                                    "adaptive": adapt_reason, "timings_ms": timings})
+                                return out
+                            else:
+                                liveness_blocked = True
+                                best_fail = "liveness_failed"
+                        else:
+                            if best_fail in ("no_face", "timeout"):
+                                best_fail = "not_recognized"
+
+                    if not is_lock or time.monotonic() >= deadline - 0.15:
+                        break
+                    # Lock slot: reset per-cycle status flags for the next look and try again.
+            finally:
+                try:
+                    cam.close()
+                except Exception:
+                    pass
 
             timings["infer_ms"] = round(infer_ms, 1)
             timings["total_ms"] = round((time.monotonic() - t0) * 1000.0, 1)
