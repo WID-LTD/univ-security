@@ -8,7 +8,7 @@ known neutral/colour/shading samples for lighting normalisation.
 from __future__ import annotations
 
 from PyQt6.QtCore import QRectF, Qt
-from PyQt6.QtGui import QColor, QPainter, QPen
+from PyQt6.QtGui import QBrush, QColor, QPainter, QPen
 from PyQt6.QtWidgets import QApplication, QWidget
 
 # name, background RGB (0-255), dot colour RGB or None
@@ -129,16 +129,33 @@ class LightRingOverlay(QWidget):
         p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
         p.fillRect(self.rect(), QColor(0, 0, 0, 0))
         p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
-        cx, cy = w / 2.0, h / 2.0
-        # Thick circular ring hugging the screen, with a soft outer halo.
-        thickness = max(34.0, min(w, h) * 0.105)
-        radius = max(40.0, min(w, h) * 0.5 - thickness * 0.60)
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        for alpha, mult in ((34, 1.55), (70, 1.24), (255, 1.0)):
+        # Thick rectangular border light covering ALL FOUR edges of the screen
+        # so the face is illuminated from every side, not just a circle.
+        thickness = max(30.0, min(w, h) * 0.085)
+        bar_alpha = 235
+        # Soft outer halo (slightly thicker bars behind the bright border).
+        p.setPen(Qt.PenStyle.NoPen)
+        for alpha, mult in ((26, 1.6), (55, 1.25)):
             col = QColor(self.color.red(), self.color.green(), self.color.blue(), alpha)
-            pen = QPen(col, thickness * mult)
-            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-            p.setPen(pen)
-            rr = radius + thickness * (mult - 1.0) * 0.5
-            p.drawEllipse(QRectF(cx - rr, cy - rr, rr * 2.0, rr * 2.0))
+            p.setBrush(QBrush(col))
+            halo = thickness * mult
+            p.drawRect(QRectF(0.0, 0.0, w, halo))                                    # top
+            p.drawRect(QRectF(0.0, h - halo, w, halo))                                # bottom
+            p.drawRect(QRectF(0.0, 0.0, halo, h))                                     # left
+            p.drawRect(QRectF(w - halo, 0.0, halo, h))                                # right
+        # Bright border bars on every edge.
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QBrush(QColor(255, 255, 255, bar_alpha)))
+        p.drawRect(QRectF(0, 0, w, thickness))          # top
+        p.drawRect(QRectF(0, h - thickness, w, thickness))  # bottom
+        p.drawRect(QRectF(0, 0, thickness, h))          # left
+        p.drawRect(QRectF(w - thickness, 0, thickness, h))  # right
+        # Inner soft glow just inside the border so light falls off toward center.
+        inner = thickness * 0.55
+        glow = QColor(255, 255, 255, 45)
+        p.setBrush(QBrush(glow))
+        p.drawRect(QRectF(inner, inner, w - inner * 2.0, inner))          # top inner
+        p.drawRect(QRectF(inner, h - inner, w - inner * 2.0, inner))      # bottom inner
+        p.drawRect(QRectF(inner, inner, inner, h - inner * 2.0))          # left inner
+        p.drawRect(QRectF(w - inner, inner, inner, h - inner * 2.0))      # right inner
         p.end()

@@ -376,7 +376,10 @@ class CameraPreview(QWidget):
         self.frame_h, self.frame_w = frame_bgr.shape[:2]
         rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
         # Blur everything that is not the primary, centred, upright face (privacy + focus).
-        sigma = 18 if primary_det is not None else 5
+        # Blur everything that is not the primary, centred, upright face (privacy + focus).
+        # Keep blur mild so the user can still see themselves and position correctly;
+        # strong blur made the preview look like the scanner "wasn't picking up" the face.
+        sigma = 6 if primary_det is not None else 2
         blurred = cv2.GaussianBlur(rgb, (0, 0), sigmaX=sigma, sigmaY=sigma)
         rgb = rgb[:, ::-1, :]
         blurred = blurred[:, ::-1, :]
@@ -556,9 +559,11 @@ class CameraPreview(QWidget):
                 p.setBrush(QColor(255, 255, 255, 60))
                 p.drawRect(img_rect)
         else:
-            # no primary face: keep a dim full view so user can position themselves
+            # no primary face: light tint only so user can still see themselves
+            # and position correctly (dark overlay hid the face and looked like
+            # the scanner wasn't picking it up).
             p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor(4, 8, 18, 130))
+            p.setBrush(QColor(4, 8, 18, 55))
             p.drawRect(img_rect)
             p.setPen(QColor(MUTED))
             p.drawText(img_rect, Qt.AlignmentFlag.AlignCenter, "Position your face in the centre")
@@ -859,7 +864,10 @@ class FaceEnrollWizard(QDialog):
                     self.step_label.setText("Low light — brightest screen + white ring light active. Hold still, starting Facial Scan…")
                 else:
                     self.step_label.setText(guide)
-                if self.face_streak >= 3:
+                # In dark mode fewer consecutive frames are needed because the
+                # camera auto-exposure is still settling after the brightness boost.
+                need_streak = 2 if self.dark_light_active else 3
+                if self.face_streak >= need_streak:
                     self._begin_capture()
             else:
                 self.face_streak = 0
@@ -887,8 +895,18 @@ class FaceEnrollWizard(QDialog):
                         wq = self.engine.face_quality(work_frame, primary)
                         if wq["luma"] >= 20.0:
                             use_frame, q = work_frame, wq
-                    if (q["ok"] and q["size"] >= 72 and q["sharpness"] >= 4.0 and
-                            16 <= q["luma"] <= 245):
+                    # Dark mode: looser quality gates while the camera AE settles
+                    # and the ring light builds up face illumination.
+                    if self.dark_light_active:
+                        min_size = 48
+                        min_sharp = 2.5
+                        min_luma = 8
+                    else:
+                        min_size = 72
+                        min_sharp = 4.0
+                        min_luma = 16
+                    if (q["ok"] and q["size"] >= min_size and q["sharpness"] >= min_sharp
+                            and min_luma <= q["luma"] <= 245):
                         self.collected.append(use_frame)
                         self.last_collect = now
                         if live_mesh is not None:
