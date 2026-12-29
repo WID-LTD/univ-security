@@ -1,0 +1,337 @@
+"""UNIV SECURITY facial authentication daemon (Unix socket, root)."""
+from __future__ import annotations
+
+import json
+import os
+import pwd
+import signal
+import socket
+import socketserver
+import struct
+import sys
+import threading
+import time
+from pathlib import Path
+
+from . import __version__
+from .auth import AuthEngine
+from .config import MODELS_DIR, SOCKET_PATH, Policy, RUN_DIR
+from .gallery import Gallery
+from .platforms import find_camera, get_illumination
+from .vision import FaceEngine
+
+MAX_LINE = 4 * 1024 * 1024  # enrollment payloads contain 12+ embeddings (~130 KB JSON)
+GREETER_USERS = {"plasmalogin", "sddm", "gdm", "lightdm", "greeter", "display-manager"}
+
+
+def _peer_uid(sock: socket.socket) -> tuple[int, int, int]:
+    try:
+        creds = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+        pid, uid, gid = struct.unpack("3i", creds)
+        return pid, uid, gid
+    except Exception:
+        return -1, -1, -1
+
+
+def _uid_name(uid: int) -> str:
+    try:
+        return pwd.getpwuid(uid).pw_name
+    except Exception:
+        return str(uid)
+
+
+def _user_uid(username: str) -> int | None:
+    try:
+        return pwd.getpwnam(username).pw_uid
+    except Exception:
+        return None
+
+
+class LumenState:
+    def __init__(self, policy: Policy | None = None):
+        self.policy = policy or Policy()
+        self.models_dir = MODELS_DIR
+        self.gallery = Gallery(policy=self.policy)
+        self.engine = FaceEngine(self.models_dir)
+        self.auth = AuthEngine(self.engine, self.gallery, self.policy)
+        self.started = time.time()
+        self.lock = threading.Lock()
+
+
+class Handler(socketserver.StreamRequestHandler):
+    server: "AuthServer"
+
+    def handle(self) -> None:
+        try:
+            self.connection.settimeout(15.0)
+            # Read until newline (not StreamRequestHandler.readline: large payloads)
+            buf = b""
+            while b"\n" not in buf and len(buf) < MAX_LINE:
+                chunk = self.connection.recv(65536)
+                if not chunk:
+                    break
+                buf += chunk
+            if not buf.strip():
+                return
+            line = buf.split(b"\n", 1)[0]
+            try:
+                req = json.loads(line.decode("utf-8", errors="replace"))
+            except Exception:
+                self._send({"ok": False, "status": "bad_request", "message": "invalid JSON"})
+                return
+            if not isinstance(req, dict):
+                self._send({"ok": False, "status": "bad_request", "message": "invalid request"})
+                return
+            pid, uid, gid = _peer_uid(self.connection)
+            req["_peer_uid"] = uid
+            req["_peer_name"] = _uid_name(uid) if uid >= 0 else "unknown"
+            try:
+                resp = self.server.dispatch(req)
+            except Exception as exc:  # never crash the daemon
+                resp = {"ok": False, "status": "internal_error", "message": str(exc)[:200]}
+            self._send(resp)
+        except (BrokenPipeError, ConnectionResetError, socket.timeout, OSError):
+            pass
+
+    def _send(self, obj: dict) -> None:
+        data = (json.dumps(obj, separators=(",", ":")) + "\n").encode("utf-8")
+        try:
+            self.wfile.write(data)
+            self.wfile.flush()
+        except OSError:
+            pass
+
+
+class AuthServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, socket_path: Path, state: LumenState):
+        self.socket_path = Path(socket_path)
+        self.state = state
+        # ensure old socket is gone
+        if self.socket_path.exists():
+            try:
+                self.socket_path.unlink()
+            except OSError:
+                pass
+        super().__init__(str(self.socket_path), Handler)
+        try:
+            os.chmod(self.socket_path, 0o666)
+            os.chmod(self.socket_path.parent, 0o755)
+        except OSError:
+            pass
+
+    def dispatch(self, req: dict) -> dict:
+        cmd = str(req.get("cmd", ""))
+        uid = int(req.get("_peer_uid", -1))
+        peer = req.get("_peer_name", "unknown")
+        st = self.state
+        if cmd == "ping":
+            return {"ok": True, "status": "pong", "version": __version__, "pid": os.getpid(),
+                    "uptime_s": round(time.time() - st.started, 1)}
+        if cmd == "status":
+            return {
+                "ok": True, "version": __version__,
+                "models_dir": str(st.models_dir),
+                "socket": str(self.socket_path),
+                "camera": find_camera(),
+                "illumination": bool(get_illumination().available()),
+                "users": st.gallery.list_users(),
+                "match_threshold": st.policy.match_threshold,
+                "liveness_threshold": st.policy.liveness_threshold,
+                "uptime_s": round(time.time() - st.started, 1),
+            }
+        if cmd == "list":
+            return {"ok": True, "users": st.gallery.list_users()}
+        if cmd == "user_status":
+            user = str(req.get("user", ""))
+            target_uid = _user_uid(user)
+            if not (uid == 0 or (target_uid is not None and uid == target_uid) or peer in GREETER_USERS):
+                return {"ok": False, "status": "forbidden", "message": "not authorized"}
+            try:
+                g = st.gallery.load(user)
+            except Exception as exc:
+                return {"ok": False, "status": "error", "message": str(exc)}
+            if not g:
+                return {"ok": True, "enrolled": False, "user": user, "anchors": 0, "adaptive": 0,
+                        "conditions": {}, "max_adaptive": st.policy.max_adaptive_slots,
+                        "adaptive_interval_h": st.policy.adaptive_interval_hours,
+                        "match_threshold": st.policy.match_threshold,
+                        "liveness_threshold": st.policy.liveness_threshold}
+            conds: dict[str, int] = {}
+            for a in g.get("anchors", []):
+                c = str(a.get("condition", "plain"))
+                conds[c] = conds.get(c, 0) + 1
+            return {"ok": True, "enrolled": bool(g.get("anchors")), "user": user,
+                    "anchors": len(g.get("anchors", [])),
+                    "adaptive": len(g.get("adaptive", [])),
+                    "conditions": conds,
+                    "last_adaptive_ts": g.get("last_adaptive_ts"),
+                    "max_adaptive": st.policy.max_adaptive_slots,
+                    "adaptive_interval_h": st.policy.adaptive_interval_hours,
+                    "match_threshold": st.policy.match_threshold,
+                    "liveness_threshold": st.policy.liveness_threshold}
+        if cmd in ("authenticate", "verify"):
+            user = str(req.get("user", ""))
+            if not user:
+                return {"ok": False, "status": "bad_request", "message": "user required"}
+            # authorization: root, the user themselves, or a login greeter
+            target_uid = _user_uid(user)
+            allowed = uid == 0 or (target_uid is not None and uid == target_uid) or peer in GREETER_USERS
+            if not allowed:
+                return {"ok": False, "status": "forbidden", "message": "peer not authorized"}
+            service = str(req.get("service", "cli"))[:32]
+            timeout_ms = req.get("timeout_ms")
+            try:
+                timeout_ms = int(timeout_ms) if timeout_ms is not None else None
+            except (TypeError, ValueError):
+                timeout_ms = None
+            resp = st.auth.authenticate(user, service=service, timeout_ms=timeout_ms)
+            resp["service"] = service
+            return resp
+        if cmd == "enroll":
+            user = str(req.get("user", ""))
+            target_uid = _user_uid(user)
+            if not (uid == 0 or (target_uid is not None and uid == target_uid)):
+                return {"ok": False, "status": "forbidden", "message": "enroll not authorized"}
+            condition = str(req.get("condition", "plain"))[:32]
+            append = bool(req.get("append", False))
+            simulate = bool(req.get("simulate", True))
+            try:
+                duration = float(req.get("duration_s", 3.0))
+            except (TypeError, ValueError):
+                duration = 3.0
+            duration = max(1.0, min(8.0, duration))
+            return st.auth.enroll(user, condition=condition, append=append,
+                                  duration_s=duration, simulate=simulate)
+        if cmd == "save_enroll":
+            # Enrollment computed by the user-facing GUI wizard (self-service).
+            import math as _math
+            user = str(req.get("user", ""))
+            target_uid = _user_uid(user)
+            if not (uid == 0 or (target_uid is not None and uid == target_uid)):
+                return {"ok": False, "status": "forbidden", "message": "enroll not authorized"}
+            records = req.get("records")
+            if not isinstance(records, list) or not records or len(records) > 40:
+                return {"ok": False, "status": "bad_request", "message": "invalid records"}
+            clean = []
+            for r in records:
+                if not isinstance(r, dict):
+                    return {"ok": False, "status": "bad_request", "message": "invalid record"}
+                emb = r.get("embedding")
+                if not isinstance(emb, list) or len(emb) != 512:
+                    return {"ok": False, "status": "bad_request", "message": "embedding must be 512-d"}
+                try:
+                    vals = [float(x) for x in emb]
+                except (TypeError, ValueError):
+                    return {"ok": False, "status": "bad_request", "message": "bad embedding value"}
+                if not all(_math.isfinite(v) for v in vals):
+                    return {"ok": False, "status": "bad_request", "message": "non-finite embedding"}
+                n = sum(v * v for v in vals) ** 0.5
+                if n < 0.5:
+                    return {"ok": False, "status": "bad_request", "message": "zero embedding"}
+                clean.append({
+                    "embedding": [v / n for v in vals],
+                    "condition": str(r.get("condition", "plain"))[:32],
+                    "source": str(r.get("source", "gui_real"))[:32],
+                })
+            condition = str(req.get("condition", "plain"))[:32]
+            append = bool(req.get("append", False))
+            try:
+                g = st.gallery.enroll(user, clean, append=append, condition=condition)
+            except Exception as exc:
+                return {"ok": False, "status": "enroll_failed", "message": str(exc)}
+            st.auth._clear_failures(user)
+            real = sum(1 for r in clean if r["source"].endswith("real"))
+            sim = len(clean) - real
+            return {"ok": True, "status": "enrolled", "user": user,
+                    "real": real, "simulated": sim, "records": len(clean),
+                    "anchors": len(g.get("anchors", [])),
+                    "adaptive": len(g.get("adaptive", [])),
+                    "condition": condition,
+                    "message": f"Facial Scan enrolled ({real} real + {sim} simulated templates)."}
+        if cmd == "get_policy":
+            user = str(req.get("user", ""))
+            target_uid = _user_uid(user)
+            if not (uid == 0 or (target_uid is not None and uid == target_uid)):
+                return {"ok": False, "status": "forbidden", "message": "not authorized"}
+            default = {"face_enabled": True, "unlock_delay_ms": 0}
+            try:
+                g = st.gallery.load(user) or {}
+                pol = dict(default); pol.update(g.get("policy") or {})
+            except Exception:
+                pol = default
+            return {"ok": True, "policy": pol}
+        if cmd == "set_policy":
+            user = str(req.get("user", ""))
+            target_uid = _user_uid(user)
+            if not (uid == 0 or (target_uid is not None and uid == target_uid)):
+                return {"ok": False, "status": "forbidden", "message": "not authorized"}
+            try:
+                g = st.gallery.load(user)
+                if not g:
+                    return {"ok": False, "status": "not_enrolled", "message": "Set up Facial Scan first."}
+                pol = dict(g.get("policy") or {})
+                if "face_enabled" in req:
+                    pol["face_enabled"] = bool(req["face_enabled"])
+                if "unlock_delay_ms" in req:
+                    try:
+                        pol["unlock_delay_ms"] = max(0, min(1500, int(req["unlock_delay_ms"])))
+                    except (TypeError, ValueError):
+                        pass
+                g["policy"] = pol
+                st.gallery.save(user, g)
+                st.gallery.audit({"event": "policy_update", "user": user, "policy": pol})
+                return {"ok": True, "policy": pol}
+            except Exception as exc:
+                return {"ok": False, "status": "error", "message": str(exc)}
+        if cmd == "delete":
+            user = str(req.get("user", ""))
+            target_uid = _user_uid(user)
+            if not (uid == 0 or (target_uid is not None and uid == target_uid)):
+                return {"ok": False, "status": "forbidden", "message": "delete not authorized"}
+            try:
+                removed = st.gallery.delete(user)
+            except Exception as exc:
+                return {"ok": False, "status": "error", "message": str(exc)}
+            return {"ok": removed, "status": "deleted" if removed else "not_found", "user": user}
+        if cmd == "stop":
+            if uid != 0:
+                return {"ok": False, "status": "forbidden"}
+            threading.Thread(target=self.shutdown, daemon=True).start()
+            return {"ok": True, "status": "stopping"}
+        return {"ok": False, "status": "bad_request", "message": f"unknown command: {cmd}"}
+
+    def server_close(self) -> None:
+        try:
+            super().server_close()
+        finally:
+            if self.socket_path.exists():
+                try:
+                    self.socket_path.unlink()
+                except OSError:
+                    pass
+
+
+def serve(socket_path: Path | None = None) -> int:
+    path = Path(socket_path or SOCKET_PATH)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(path.parent, 0o755)
+    except OSError:
+        pass
+    state = LumenState()
+    server = AuthServer(path, state)
+
+    def _term(signum, frame):
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _term)
+    signal.signal(signal.SIGINT, _term)
+    print(f"univ-security daemon {__version__} listening on {path} (user={os.geteuid()})", flush=True)
+    try:
+        server.serve_forever(poll_interval=0.2)
+    finally:
+        server.server_close()
+    return 0

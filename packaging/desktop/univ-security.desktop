@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=UNIV SECURITY — Biometric Login
+Comment=Manage Facial Scan and Print Scan (on-device biometric authentication)
+Exec=/usr/local/bin/univ-security gui
+Icon=security-high
+Terminal=false
+Categories=System;Settings;Security;
+Keywords=face;fingerprint;biometric;login;unlock;security;

@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# UNIV SECURITY launcher — uses the project venv
+set -euo pipefail
+ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+PY="$ROOT/.venv/bin/python"
+if [ ! -x "$PY" ]; then
+  echo "UNIV SECURITY venv not found at $ROOT/.venv" >&2
+  exit 1
+fi
+cd "$ROOT"
+export PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}"
+exec "$PY" -m univ_security.cli "$@"

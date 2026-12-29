@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "univ-security"
+version = "0.1.0"
+description = "UNIV SECURITY — display-illuminated, occlusion- and age-adaptive biometric authentication (Facial Scan + Print Scan)"
+requires-python = ">=3.10"
+dependencies = [
+  "numpy",
+  "opencv-python-headless",
+  "onnxruntime",
+  "pillow",
+]
+
+[project.scripts]
+univ-security = "univ_security.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["univ_security*"]

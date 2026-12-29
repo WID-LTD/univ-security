@@ -1,0 +1,275 @@
+"""Vision engine: YuNet detection + ArcFace (w600k_mbf) embeddings + MiniFASNet PAD."""
+from __future__ import annotations
+
+import math
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+import cv2
+import numpy as np
+import onnxruntime as ort
+
+# Standard ArcFace 112x112 5-point template (eyes, nose, mouth corners)
+ARCFACE_TEMPLATE = np.array(
+    [
+        [38.2946, 51.6963],
+        [73.5318, 51.5014],
+        [56.0252, 71.7366],
+        [41.5493, 92.3655],
+        [70.7299, 92.2041],
+    ],
+    dtype=np.float32,
+)
+
+
+@dataclass
+class Detection:
+    x: float
+    y: float
+    w: float
+    h: float
+    score: float
+    landmarks: np.ndarray  # (5,2)
+
+    @property
+    def area(self) -> float:
+        return self.w * self.h
+
+    @property
+    def center(self) -> tuple[float, float]:
+        return self.x + self.w / 2.0, self.y + self.h / 2.0
+
+
+class FaceEngine:
+    def __init__(self, models_dir: Path | str, intra_op_threads: int | None = None):
+        self.models_dir = Path(models_dir)
+        if intra_op_threads:
+            so = ort.SessionOptions()
+            so.intra_op_num_threads = int(intra_op_threads)
+            so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+            self._so = so
+        else:
+            self._so = None
+        yunet = self.models_dir / "yunet.onnx"
+        arc = self.models_dir / "arcface_mbf.onnx"
+        liveness = self.models_dir / "minifasnet_v2.onnx"
+        for p in (yunet, arc, liveness):
+            if not p.exists():
+                raise FileNotFoundError(f"missing model: {p}")
+        self.detector = cv2.FaceDetectorYN.create(
+            str(yunet), "", (640, 480), 0.65, 0.4, 5000
+        )
+        providers = ["CPUExecutionProvider"]
+        self.arc = ort.InferenceSession(str(arc), sess_options=self._so, providers=providers)
+        self.pad = ort.InferenceSession(str(liveness), sess_options=self._so, providers=providers)
+        self._arc_input = self.arc.get_inputs()[0].name
+        self._pad_input = self.pad.get_inputs()[0].name
+        self._warm()
+
+    def _warm(self) -> None:
+        dummy = np.zeros((1, 3, 112, 112), dtype=np.float32)
+        self.arc.run(None, {self._arc_input: dummy})
+        self.pad.run(None, {self._pad_input: np.zeros((1, 3, 80, 80), dtype=np.float32)})
+        img = np.zeros((480, 640, 3), dtype=np.uint8)
+        try:
+            self.detect(img)
+        except Exception:
+            pass
+
+    # -- detection --------------------------------------------------------
+    def detect(self, frame_bgr: np.ndarray) -> list[Detection]:
+        if frame_bgr is None or frame_bgr.size == 0:
+            return []
+        h, w = frame_bgr.shape[:2]
+        self.detector.setInputSize((w, h))
+        _, faces = self.detector.detect(frame_bgr)
+        out: list[Detection] = []
+        if faces is None:
+            return out
+        for f in faces:
+            x, y, fw, fh = [float(v) for v in f[:4]]
+            score = float(f[-1]) if len(f) >= 15 else 1.0
+            kps = np.asarray(f[4:14], dtype=np.float32).reshape(5, 2)
+            if fw <= 0 or fh <= 0:
+                continue
+            out.append(Detection(x, y, fw, fh, score, kps))
+        out.sort(key=lambda d: d.area * d.score, reverse=True)
+        return out
+
+    # -- alignment / embedding --------------------------------------------
+    @staticmethod
+    def align(frame_bgr: np.ndarray, landmarks: np.ndarray) -> np.ndarray:
+        src = np.asarray(landmarks, dtype=np.float32).reshape(-1, 2)
+        m, _ = cv2.estimateAffinePartial2D(src, ARCFACE_TEMPLATE, method=cv2.LMEDS)
+        if m is None:
+            m = cv2.getAffineTransform(src[:3], ARCFACE_TEMPLATE[:3])
+        return cv2.warpAffine(frame_bgr, m, (112, 112), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+
+    def embed(self, aligned_bgr: np.ndarray) -> np.ndarray:
+        rgb = cv2.cvtColor(aligned_bgr, cv2.COLOR_BGR2RGB)
+        blob = (rgb.astype(np.float32) - 127.5) / 127.5
+        blob = np.transpose(blob, (2, 0, 1))[None, ...]
+        out = self.arc.run(None, {self._arc_input: blob})[0][0].astype(np.float32)
+        n = float(np.linalg.norm(out))
+        return out / max(n, 1e-9)
+
+    # -- passive liveness (MiniFASNet) ------------------------------------
+    def liveness_probs(self, frame_bgr: np.ndarray, bbox: tuple[float, float, float, float]) -> np.ndarray:
+        x, y, w, h = bbox
+        cx, cy = x + w / 2.0, y + h / 2.0
+        side = max(w, h) * 2.7
+        x1, y1 = int(round(cx - side / 2)), int(round(cy - side / 2))
+        x2, y2 = int(round(cx + side / 2)), int(round(cy + side / 2))
+        fh, fw = frame_bgr.shape[:2]
+        x1c, y1c = max(0, x1), max(0, y1)
+        x2c, y2c = min(fw, x2), min(fh, y2)
+        if x2c - x1c < 8 or y2c - y1c < 8:
+            return np.array([0.0, 0.0, 1.0], dtype=np.float32)
+        crop = frame_bgr[y1c:y2c, x1c:x2c]
+        # replicate-pad to keep the face centered when the expanded box leaves the frame
+        pad_l, pad_t = x1c - x1, y1c - y1
+        pad_r, pad_b = x2 - x2c, y2 - y2c
+        if any((pad_l, pad_t, pad_r, pad_b)):
+            crop = cv2.copyMakeBorder(crop, pad_t, pad_b, pad_l, pad_r, cv2.BORDER_REPLICATE)
+        crop = cv2.resize(crop, (80, 80), interpolation=cv2.INTER_LINEAR)
+        blob = np.transpose(crop.astype(np.float32), (2, 0, 1))[None, ...]
+        logits = self.pad.run(None, {self._pad_input: blob})[0][0].astype(np.float64)
+        e = np.exp(logits - logits.max())
+        return (e / e.sum()).astype(np.float32)
+
+    # -- quality ----------------------------------------------------------
+    @staticmethod
+    def face_quality(frame_bgr: np.ndarray, det: Detection) -> dict:
+        fh, fw = frame_bgr.shape[:2]
+        x1 = max(0, int(det.x)); y1 = max(0, int(det.y))
+        x2 = min(fw, int(det.x + det.w)); y2 = min(fh, int(det.y + det.h))
+        if x2 - x1 < 8 or y2 - y1 < 8:
+            return {"ok": False, "sharpness": 0.0, "luma": 0.0, "size": 0}
+        crop = frame_bgr[y1:y2, x1:x2]
+        gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+        sharp = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+        luma = float(gray.mean())
+        return {"ok": True, "sharpness": sharp, "luma": luma, "size": int(min(det.w, det.h))}
+
+    # -- simulated conditions at enrollment -------------------------------
+    @staticmethod
+    def simulate_variants(aligned_bgr: np.ndarray) -> list[tuple[str, np.ndarray]]:
+        """Offline simulated dark/glare/glasses/mask variants (no AI generation)."""
+        img = aligned_bgr.astype(np.float32)
+        H, W = img.shape[:2]
+        rng = np.random.default_rng(42)
+        out: list[tuple[str, np.ndarray]] = []
+
+        def noisy(x: np.ndarray, sigma: float) -> np.ndarray:
+            return np.clip(x + rng.normal(0, sigma, x.shape), 0, 255).astype(np.uint8)
+
+        # low-light / screen-lit approximations (exposure scale + gamma + sensor noise)
+        dark1 = 255.0 * np.power(np.clip(img / 255.0, 0, 1), 1.25) * 0.28
+        out.append(("sim_dark", noisy(dark1, 4.0)))
+        dark2 = 255.0 * np.power(np.clip(img / 255.0, 0, 1), 1.45) * 0.14
+        out.append(("sim_dark_deep", noisy(dark2, 6.0)))
+
+        # glare / over-exposure approximations (gain + clipping + loss of contrast)
+        for tag, gain in (("sim_glare_mid", 1.7), ("sim_glare_high", 2.6)):
+            g = 255.0 * np.clip((img / 255.0) * gain, 0, 1)
+            g = np.clip((g - 128) * 0.75 + 140, 0, 255)
+            out.append((tag, g.astype(np.uint8)))
+
+        # synthetic glasses: frames + lens reflections
+        gl = aligned_bgr.copy()
+        frame_col = (20, 20, 25)
+        cv2.rectangle(gl, (18, 36), (52, 56), frame_col, 2)
+        cv2.rectangle(gl, (60, 36), (94, 56), frame_col, 2)
+        cv2.line(gl, (52, 43), (60, 43), frame_col, 2)
+        cv2.line(gl, (18, 43), (8, 46), frame_col, 2)
+        cv2.line(gl, (94, 43), (104, 46), frame_col, 2)
+        overlay = gl.copy()
+        cv2.rectangle(overlay, (21, 39), (34, 53), (235, 240, 245), -1)
+        cv2.rectangle(overlay, (63, 39), (74, 53), (230, 238, 245), -1)
+        gl = cv2.addWeighted(overlay, 0.28, gl, 0.72, 0)
+        out.append(("sim_glasses", gl))
+
+        # synthetic mask covering nose/mouth/chin
+        mk = aligned_bgr.copy()
+        pts = np.array([[16, 62], [96, 62], [92, 111], [20, 111]], dtype=np.int32)
+        overlay = mk.copy()
+        cv2.fillConvexPoly(overlay, pts, (190, 205, 220))
+        cv2.polylines(overlay, [pts], True, (120, 140, 165), 2)
+        cv2.line(overlay, (30, 84), (82, 84), (150, 165, 185), 1)
+        mk = cv2.addWeighted(overlay, 0.82, mk, 0.18, 0)
+        out.append(("sim_mask", mk))
+
+        # glasses + mask combined
+        gm = mk.copy()
+        cv2.rectangle(gm, (18, 36), (52, 56), frame_col, 2)
+        cv2.rectangle(gm, (60, 36), (94, 56), frame_col, 2)
+        cv2.line(gm, (52, 43), (60, 43), frame_col, 2)
+        out.append(("sim_glasses_mask", gm))
+
+        # simulated aging (colour/gray shift + fine line texture; used for lifelong memory)
+        for tag, strength in (("sim_aging", 0.55), ("sim_aging_plus", 1.0)):
+            base = aligned_bgr.astype(np.float32)
+            gray = cv2.cvtColor(aligned_bgr, cv2.COLOR_BGR2GRAY)
+            gray3 = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR).astype(np.float32)
+            age = base * (1.0 - 0.28 * strength) + gray3 * (0.28 * strength)
+            age[..., 2] *= (1.0 + 0.05 * strength)   # warmer (BGR: red channel)
+            age[..., 0] *= (1.0 - 0.04 * strength)
+            age = np.clip(age, 0, 255).astype(np.uint8)
+            lines = age.copy()
+            # forehead lines, crow's feet, nasolabial folds
+            for y in (20, 26, 32):
+                cv2.line(lines, (40, y), (72, y), (105, 90, 80), 1)
+            for dx in (0, 1):
+                cv2.line(lines, (27 + dx, 49), (20, 45), (105, 90, 80), 1)
+                cv2.line(lines, (85 - dx, 49), (92, 45), (105, 90, 80), 1)
+                cv2.line(lines, (32, 94), (24, 88), (105, 90, 80), 1)
+                cv2.line(lines, (80, 94), (88, 88), (105, 90, 80), 1)
+            age = cv2.addWeighted(lines, 0.45 * strength, age, 1.0 - 0.45 * strength, 0)
+            age = cv2.GaussianBlur(age, (3, 3), 0)
+            out.append((tag, age))
+        return out
+
+    @staticmethod
+    def luma_stats(frame_bgr: np.ndarray) -> dict:
+        gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+        h, w = gray.shape[:2]
+        c = gray[int(h * 0.2):int(h * 0.85), int(w * 0.2):int(w * 0.8)]
+        return {
+            "mean": float(gray.mean()),
+            "center": float(c.mean()) if c.size else float(gray.mean()),
+            "p95": float(np.percentile(c, 95)) if c.size else float(np.percentile(gray, 95)),
+            "clipped": float((c >= 250).mean()) if c.size else float((gray >= 250).mean()),
+            "sharpness": float(cv2.Laplacian(gray, cv2.CV_64F).var()),
+        }
+
+
+def cosine(a: np.ndarray, b: np.ndarray) -> float:
+    return float(np.dot(a, b))
+
+
+def select_primary_face(dets: list[Detection], frame_w: int, frame_h: int) -> Detection | None:
+    """Pick the single user looking straight at the camera (largest, centred, upright).
+
+    Other people in the frame are deliberately ignored (and blurred in the preview).
+    """
+    best = None
+    best_score = -1.0
+    for d in dets:
+        if d.w < 0.06 * frame_w or d.h < 0.06 * frame_h:
+            continue
+        ar = d.h / max(d.w, 1.0)
+        if ar < 0.80 or ar > 1.95:
+            continue
+        cx, cy = d.center
+        cpen = ((cx - frame_w / 2.0) / (0.34 * frame_w)) ** 2 + ((cy - frame_h * 0.47) / (0.38 * frame_h)) ** 2
+        # upright / frontal check from the eye line
+        kps = d.landmarks
+        tilt = abs(float(kps[1][1] - kps[0][1])) / (abs(float(kps[1][0] - kps[0][0])) + 1e-6)
+        if tilt > 0.45:
+            continue
+        score = d.area * d.score * math.exp(-cpen) * math.exp(-(tilt / 0.30) ** 2)
+        if score > best_score:
+            best_score = score
+            best = d
+    return best

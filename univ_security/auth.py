@@ -1,0 +1,290 @@
+"""Authentication and enrollment logic for Facial Scan."""
+from __future__ import annotations
+
+import threading
+import time
+from typing import Callable
+
+import numpy as np
+
+from .capture import capture_frames, enroll_capture
+from .config import Policy
+from .gallery import Gallery, GalleryError
+from .platforms import Camera, get_illumination
+from .vision import FaceEngine, cosine, select_primary_face
+
+MESSAGES = {
+    "verified": "Facial Scan verified.",
+    "disabled": "Facial Scan is turned off in settings. Enter your password.",
+    "not_enrolled": "Facial Scan is not set up for this account. Enter your password.",
+    "rate_limited": "Too many facial scan attempts. Enter your password.",
+    "camera_error": "Facial Scan unavailable (camera). Enter your password.",
+    "no_frame": "Camera returned no frames. Enter your password.",
+    "too_dark": "Too dark for Facial Scan. Enter your password.",
+    "no_face": "Face not detected. Enter your password.",
+    "liveness_failed": "Facial Scan could not confirm a live face. Enter your password.",
+    "not_recognized": "Face not recognized. Enter your password.",
+    "timeout": "Facial Scan timed out. Enter your password.",
+}
+
+
+class AuthEngine:
+    def __init__(self, engine: FaceEngine, gallery: Gallery, policy: Policy | None = None,
+                 camera_factory: Callable[[], Camera] = Camera,
+                 illumination_factory: Callable[[], object] = get_illumination):
+        self.engine = engine
+        self.gallery = gallery
+        self.policy = policy or gallery.policy
+        self.camera_factory = camera_factory
+        self.illumination = illumination_factory()
+        self._lock = threading.RLock()
+        self._failures: dict[str, list[float]] = {}
+        self._paused_until: dict[str, float] = {}
+
+    # -- rate limiting ----------------------------------------------------
+    def _rate_limited(self, user: str, now: float) -> float | None:
+        until = self._paused_until.get(user, 0.0)
+        if until > now:
+            return until - now
+        return None
+
+    def _record_failure(self, user: str, now: float) -> None:
+        p = self.policy
+        lst = [t for t in self._failures.get(user, []) if now - t <= p.failure_window_s]
+        lst.append(now)
+        self._failures[user] = lst
+        if len(lst) >= p.max_face_failures:
+            self._paused_until[user] = now + p.rate_limit_pause_s
+
+    def _clear_failures(self, user: str) -> None:
+        self._failures.pop(user, None)
+        self._paused_until.pop(user, None)
+
+    def _result(self, user: str, ok: bool, status: str, **extra) -> dict:
+        r = {
+            "ok": bool(ok),
+            "status": status,
+            "message": MESSAGES.get(status, "Facial Scan failed. Enter your password."),
+            "user": user,
+        }
+        r.update(extra)
+        return r
+
+    # -- enroll -----------------------------------------------------------
+    def enroll(self, user: str, condition: str = "plain", append: bool = False,
+               duration_s: float = 3.0, simulate: bool = True,
+               max_real: int = 5) -> dict:
+        t0 = time.monotonic()
+        with self._lock:
+            cam = self.camera_factory()
+            try:
+                with cam:
+                    frames = enroll_capture(cam, self.illumination, duration_s=duration_s)
+            except Exception as exc:
+                return self._result(user, False, "camera_error", detail=str(exc))
+            candidates: list[tuple[float, np.ndarray, object]] = []
+            for fr in frames:
+                dets = self.engine.detect(fr)
+                if not dets:
+                    continue
+                det = dets[0]
+                q = self.engine.face_quality(fr, det)
+                if not q["ok"] or q["size"] < self.policy.min_face_px * 1.2:
+                    continue
+                if q["luma"] < 18 or q["sharpness"] < 5.0:
+                    continue
+                candidates.append((q["sharpness"], fr, det))
+            if not candidates:
+                return self._result(user, False, "no_face",
+                                    detail=f"captured {len(frames)} frames, no usable face")
+            candidates.sort(key=lambda x: x[0], reverse=True)
+            # pick up to max_real frames, preferring sharp frames spread across the burst
+            chosen = candidates[: max_real]
+            records: list[dict] = []
+            best_aligned = None
+            real_embs: list[np.ndarray] = []
+            for sharp, fr, det in chosen:
+                aligned = self.engine.align(fr, det.landmarks)
+                emb = self.engine.embed(aligned)
+                real_embs.append(emb)
+                if best_aligned is None:
+                    best_aligned = aligned
+                records.append({"embedding": emb.tolist(), "condition": condition, "source": "enroll_real"})
+            sim_count = 0
+            if simulate and best_aligned is not None:
+                for tag, var in self.engine.simulate_variants(best_aligned):
+                    emb = self.engine.embed(var)
+                    records.append({"embedding": emb.tolist(), "condition": tag, "source": "enroll_sim"})
+                    sim_count += 1
+            try:
+                g = self.gallery.enroll(user, records, append=append, condition=condition)
+            except GalleryError as exc:
+                return self._result(user, False, "enroll_failed", detail=str(exc))
+            self._clear_failures(user)
+            return self._result(
+                user, True, "enrolled",
+                message=f"Facial Scan enrolled ({len(real_embs)} real + {sim_count} simulated templates).",
+                real=len(real_embs), simulated=sim_count,
+                anchors=len(g["anchors"]), adaptive=len(g.get("adaptive", [])),
+                duration_ms=round((time.monotonic() - t0) * 1000, 1),
+                condition=condition,
+            )
+
+    # -- authenticate -----------------------------------------------------
+    def authenticate(self, user: str, service: str = "unknown", timeout_ms: int | None = None) -> dict:
+        t0 = time.monotonic()
+        max_s = self.policy.attempt_timeout_s
+        if timeout_ms:
+            max_s = min(max_s, max(0.4, timeout_ms / 1000.0))
+        deadline = t0 + max_s
+
+        with self._lock:
+            now = time.monotonic()
+            pause = self._rate_limited(user, now)
+            if pause is not None:
+                self.gallery.audit({"event": "authenticate", "user": user, "service": service,
+                                    "ok": False, "status": "rate_limited"})
+                return self._result(user, False, "rate_limited", retry_after_s=round(pause, 1))
+            try:
+                gallery = self.gallery.load(user)
+            except GalleryError:
+                gallery = None
+            if not gallery or not gallery.get("anchors"):
+                return self._result(user, False, "not_enrolled")
+            user_policy = gallery.get("policy") or {}
+            if user_policy.get("face_enabled") is False:
+                return self._result(user, False, "disabled")
+
+            timings = {}
+            try:
+                cam = self.camera_factory()
+                with cam:
+                    cap = capture_frames(cam, self.illumination, deadline)
+            except Exception as exc:
+                self.gallery.audit({"event": "authenticate", "user": user, "service": service,
+                                    "ok": False, "status": "camera_error"})
+                return self._result(user, False, "camera_error", detail=str(exc))
+
+            timings["capture_ms"] = round(cap.capture_ms, 1)
+            timings["frames"] = len(cap.frames)
+            if not cap.frames:
+                return self._result(user, False, "no_frame", mode=cap.mode, timings_ms=timings)
+
+            mode = cap.mode
+            best_fail = "no_face"
+            liveness_blocked = False
+            max_sim = -1.0
+            best_meta = None
+            infer_ms = 0.0
+            saw_face = False
+            saw_noisy_dark = False
+
+            for i, frame in enumerate(cap.frames):
+                if time.monotonic() >= deadline and i > 0:
+                    if best_fail == "no_face":
+                        best_fail = "timeout"
+                    break
+                t_inf = time.monotonic()
+                try:
+                    dets = self.engine.detect(frame)
+                except Exception:
+                    continue
+                if not dets:
+                    continue
+                det = select_primary_face(dets, frame.shape[1], frame.shape[0])
+                if det is None:
+                    continue
+                q = self.engine.face_quality(frame, det)
+                if q["size"] < self.policy.min_face_px:
+                    continue
+                min_sharp = 3.0 if mode == "dark" else 6.0
+                if q["sharpness"] < min_sharp:
+                    continue
+                if q["luma"] < 12.0:
+                    saw_noisy_dark = True
+                    continue
+                saw_face = True
+                try:
+                    aligned = self.engine.align(frame, det.landmarks)
+                    emb = self.engine.embed(aligned)
+                    probs = self.engine.liveness_probs(frame, (det.x, det.y, det.w, det.h))
+                except Exception:
+                    continue
+                infer_ms += (time.monotonic() - t_inf) * 1000.0
+                real = float(probs[1])
+                m = self.gallery.match(gallery, emb)
+                if m["sim"] > max_sim:
+                    max_sim = m["sim"]
+                    best_meta = {
+                        "score": round(m["sim"], 4),
+                        "anchor_max": round(m["anchor_max"], 4),
+                        "adaptive_max": round(m["adaptive_max"], 4),
+                        "best_source": m.get("source"),
+                        "best_condition": m.get("condition"),
+                        "liveness": {"print": round(float(probs[0]), 4),
+                                     "real": round(real, 4),
+                                     "replay": round(float(probs[2]), 4)},
+                        "face_size": q["size"], "sharpness": round(q["sharpness"], 1),
+                    }
+                if m["sim"] >= self.policy.match_threshold:
+                    if real >= self.policy.liveness_threshold:
+                        adapt_reason = "not_attempted"
+                        try:
+                            _, adapt_reason = self.gallery.maybe_adapt(user, gallery, emb, m)
+                        except Exception:
+                            adapt_reason = "error"
+                        try:
+                            delay_ms = int(user_policy.get("unlock_delay_ms", 0) or 0)
+                        except (TypeError, ValueError):
+                            delay_ms = 0
+                        if delay_ms > 0:
+                            time.sleep(min(delay_ms / 1000.0, max(0.0, deadline - time.monotonic())))
+                        timings["infer_ms"] = round(infer_ms, 1)
+                        timings["total_ms"] = round((time.monotonic() - t0) * 1000.0, 1)
+                        self._clear_failures(user)
+                        out = self._result(
+                            user, True, "verified", mode=mode,
+                            score=round(m["sim"], 4),
+                            anchor_max=round(m["anchor_max"], 4),
+                            adaptive_max=round(m["adaptive_max"], 4),
+                            liveness={"print": round(float(probs[0]), 4),
+                                      "real": round(real, 4),
+                                      "replay": round(float(probs[2]), 4)},
+                            adaptive=adapt_reason, timings_ms=timings,
+                        )
+                        self.gallery.audit({"event": "authenticate", "user": user, "service": service,
+                                            "ok": True, "status": "verified", "mode": mode,
+                                            "score": out["score"], "real": out["liveness"]["real"],
+                                            "adaptive": adapt_reason, "timings_ms": timings})
+                        return out
+                    else:
+                        liveness_blocked = True
+                        best_fail = "liveness_failed"
+                else:
+                    if best_fail in ("no_face", "timeout"):
+                        best_fail = "not_recognized"
+
+            timings["infer_ms"] = round(infer_ms, 1)
+            timings["total_ms"] = round((time.monotonic() - t0) * 1000.0, 1)
+            if not saw_face:
+                status = "too_dark" if (saw_noisy_dark or mode == "dark") else "no_face"
+            elif liveness_blocked:
+                status = "liveness_failed"
+            elif saw_face and max_sim >= 0:
+                status = "not_recognized"
+            else:
+                status = "no_face"
+            if time.monotonic() >= deadline and status == "no_face":
+                status = "timeout"
+
+            judged = status in ("not_recognized", "liveness_failed")
+            if judged:
+                self._record_failure(user, time.monotonic())
+            self.gallery.audit({
+                "event": "authenticate", "user": user, "service": service,
+                "ok": False, "status": status, "mode": mode,
+                "score": round(max_sim, 4) if max_sim >= 0 else None,
+                "timings_ms": timings,
+            })
+            return self._result(user, False, status, mode=mode,
+                                timings_ms=timings, **(best_meta or {}))

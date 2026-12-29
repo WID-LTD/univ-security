@@ -1,0 +1,29 @@
+#%PAM-1.0
+# UNIV SECURITY — Plasma Login Manager with Facial Scan + Print Scan.
+# Based on /usr/lib/pam.d/plasmalogin and /etc/pam.d/system-login.
+# Password (pam_unix) is always the fallback; biometric failures return
+# PAM_AUTHINFO_UNAVAIL and are never counted by pam_faillock.
+
+auth        required                    pam_shells.so
+auth        requisite                   pam_nologin.so
+auth        required                    pam_faillock.so      preauth
+-auth       sufficient                  pam_lumenid.so
+-auth       sufficient                  pam_fprintd.so       timeout=8
+-auth       [success=2 default=ignore]  pam_systemd_home.so
+auth        [success=1 default=bad]     pam_unix.so          try_first_pass nullok
+auth        [default=die]               pam_faillock.so      authfail
+auth        optional                    pam_permit.so
+auth        required                    pam_env.so
+auth        required                    pam_faillock.so      authsucc
+-auth       optional                    pam_gnome_keyring.so
+-auth       optional                    pam_kwallet5.so
+
+account     include                     system-login
+
+password    include                     system-login
+-password   optional                    pam_gnome_keyring.so use_authtok
+
+session     optional                    pam_keyinit.so       force revoke
+session     include                     system-login
+-session    optional                    pam_gnome_keyring.so auto_start
+-session    optional                    pam_kwallet5.so      auto_start

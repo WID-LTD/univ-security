@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+build/
+dist/
+
+# Local models (downloaded separately; only hashes/license notes are committed)
+models/*.onnx
+models/*.zip
+
+# Local biometric data / runtime state — NEVER commit
+*.jsonl
+*.sock
+.audit/
+local-data/
+/tmp/
+*.pem
+*.key
+*.log
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

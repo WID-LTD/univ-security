@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=UNIV SECURITY — Biometric Login
+Comment=Set up Facial Scan and Print Scan, and manage biometric sign-in
+Icon=security-high
+Exec=/usr/local/bin/univ-security gui
+Terminal=false
+NoDisplay=true
+X-KDE-System-Settings-Parent-Category=system-administration
+X-KDE-Weight=60

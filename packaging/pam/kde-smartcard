@@ -1,0 +1,16 @@
+#%PAM-1.0
+# UNIV SECURITY — Facial Scan in the KDE noninteractive biometric slot.
+# Managed block. Original vendor stack: /usr/lib/pam.d/kde-smartcard
+# The password stack (/etc/pam.d/kde) is untouched, so typing a password
+# always works even if this slot fails.
+auth       requisite                   pam_nologin.so
+auth       requisite                   pam_faillock.so      preauth
+-auth      required                    pam_lumenid.so
+auth       required                    pam_shells.so
+auth       required                    pam_env.so
+
+account    include                     system-local-login
+
+password   required                    pam_deny.so
+
+session    include                     system-local-login

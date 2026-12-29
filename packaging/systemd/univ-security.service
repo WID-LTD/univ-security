@@ -1,0 +1,34 @@
+[Unit]
+Description=UNIV SECURITY biometric authentication daemon (Facial Scan)
+Documentation=https://github.com/WID-LTD/univ-security
+After=local-fs.target systemd-udevd.service
+Before=display-manager.service
+
+[Service]
+Type=simple
+WorkingDirectory=/home/wizzyboypondec/projects/univ-security
+Environment=PYTHONPATH=/home/wizzyboypondec/projects/univ-security
+ExecStart=/home/wizzyboypondec/projects/univ-security/bin/univ-security serve
+Restart=on-failure
+RestartSec=2
+RuntimeDirectory=univ-security
+RuntimeDirectoryMode=0755
+StateDirectory=univ-security
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+ProtectHome=read-only
+ProtectSystem=strict
+ReadWritePaths=/var/lib/univ-security /run/univ-security /sys/class/backlight
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

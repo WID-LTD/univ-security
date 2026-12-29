@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# UNIV SECURITY — Linux/KDE installer (reference implementation for Plasma 6.7/6.8 PAM)
+# Run from the repository root: sudo scripts/install-linux.sh [target-user]
+# SAFETY: backs up PAM/KDE config; NEVER touches account passwords, sudo or polkit stacks.
+set -euo pipefail
+
+if [ "$(id -u)" -ne 0 ]; then echo "Run as root: sudo $0 [username]" >&2; exit 1; fi
+ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+TARGET_USER="${1:-${SUDO_USER:-$(logname 2>/dev/null || echo root)}}"
+TARGET_HOME="$(getent passwd "$TARGET_USER" | cut -d: -f6)"
+TS="$(date +%Y%m%d-%H%M%S)"
+BK="$TARGET_HOME/univ-security-backups/install-$TS"
+mkdir -p "$BK/etc-pam" "$BK/plasma"
+cp -a /etc/pam.d "$BK/etc-pam/" 2>/dev/null || true
+cp -a "$TARGET_HOME/.config/kscreenlockerrc" "$BK/plasma/" 2>/dev/null || true
+echo "$BK" > "$TARGET_HOME/univ-security-backups/LATEST_INSTALL"
+
+echo "== 1. Python dependencies (expects .venv next to repo) =="
+if [ ! -x "$ROOT/.venv/bin/python" ]; then
+  echo "Create the venv first: cd $ROOT && uv venv --system-site-packages --python /usr/bin/python3 .venv && uv pip install --python .venv/bin/python numpy opencv-python-headless onnxruntime pillow" >&2
+  exit 1
+fi
+if [ ! -f "$ROOT/models/yunet.onnx" ] || [ ! -f "$ROOT/models/arcface_mbf.onnx" ] || [ ! -f "$ROOT/models/minifasnet_v2.onnx" ]; then
+  echo "Missing face models. See $ROOT/models/README.md" >&2
+  exit 1
+fi
+
+echo "== 2. Build and install PAM module =="
+mkdir -p "$ROOT/build"
+gcc -O2 -Wall -Wextra -fPIC -shared -o "$ROOT/build/pam_lumenid.so" "$ROOT/tools/pam_lumenid.c" -lpam
+gcc -O2 -Wall -Wextra -o "$ROOT/build/pam_harness" "$ROOT/tools/pam_harness.c" -lpam
+install -m 0644 "$ROOT/build/pam_lumenid.so" /usr/lib/security/pam_lumenid.so
+
+echo "== 3. Install PAM overrides (vendor files in /usr/lib/pam.d stay untouched) =="
+install -m 0644 "$ROOT/packaging/pam/kde-smartcard" /etc/pam.d/kde-smartcard
+install -m 0644 "$ROOT/packaging/pam/plasmalogin" /etc/pam.d/plasmalogin
+
+echo "== 4. Install and start daemon =="
+sed "s#/home/wizzyboypondec/projects/univ-security#$ROOT#g" \
+  "$ROOT/packaging/systemd/univ-security.service" > /etc/systemd/system/univ-security.service
+systemctl daemon-reload
+systemctl enable --now univ-security.service
+
+echo "== 5. Launcher + native System Settings KCM page (same window, no separate app entry) =="
+ln -sf "$ROOT/bin/univ-security" /usr/local/bin/univ-security
+# remove stale standalone/external entries if upgrading from an older layout
+rm -f /usr/share/applications/univ-security.desktop \
+      /usr/share/plasma/systemsettings/externalmodules/univ-security.desktop
+cmake -S "$ROOT/kcm" -B "$ROOT/kcm/build" >/dev/null
+cmake --build "$ROOT/kcm/build" -j"$(nproc)" >/dev/null
+install -m 0755 "$ROOT/kcm/build/kcm_univsecurity.so" \
+  /usr/lib/qt6/plugins/plasma/kcms/systemsettings/kcm_univsecurity.so
+
+echo "== 6. KDE config: show fingerprint option on lock screen =="
+if id "$TARGET_USER" >/dev/null 2>&1 && command -v kwriteconfig6 >/dev/null; then
+  sudo -u "$TARGET_USER" kwriteconfig6 --file kscreenlockerrc --group Authenticators --key Fingerprint true || true
+fi
+
+echo "== 7. Print Scan dependencies (manual/AUR) =="
+if ! command -v fprintd-list >/dev/null; then
+  echo "Install fprintd + libfprint driver: sudo pacman -S fprintd; yay -S libfprint-goodix-538d-git (for Goodix 538d)"
+fi
+
+echo "== Done. Backups: $BK =="
+echo "Next: open 'univ-security gui' or System Settings → System Administration → UNIV SECURITY."
+echo "Rollback at any time: sudo $ROOT/scripts/rollback.sh"
