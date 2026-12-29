@@ -10,6 +10,7 @@
 #include <QProcess>
 #include <QPushButton>
 #include <QStandardPaths>
+#include <QTimer>
 #include <QVBoxLayout>
 #include <QWidget>
 
@@ -49,6 +50,11 @@ public:
     {
         buildUi();
         refresh();
+        // The capture wizard runs as a detached process; poll so this page updates as
+        // soon as a face/fingerprint enrollment finishes (no manual Refresh needed).
+        auto *poll = new QTimer(this);
+        connect(poll, &QTimer::timeout, this, &UnivSecurityKcm::refresh);
+        poll->start(2000);
     }
 
     void refresh()
@@ -56,7 +62,7 @@ public:
         const QString user = currentUser();
         // Facial Scan status (daemon must be running)
         const QString face = capture(QStringLiteral("/usr/local/bin/univ-security"),
-                                     {QStringLiteral("face-status"), QStringLiteral("--user"), user});
+                                     {QStringLiteral("face-status"), QStringLiteral("--user"), user}, 2500);
         m_faceStatus->setText(face.isEmpty()
                                   ? QStringLiteral("Facial Scan daemon is not running. Start univ-security.service.")
                                   : face);
@@ -71,7 +77,7 @@ public:
                                               : QStringLiteral("Set Up Facial Scan…"));
         }
         // Print Scan status
-        const QString fp = capture(QStringLiteral("fprintd-list"), {user});
+        const QString fp = capture(QStringLiteral("fprintd-list"), {user}, 2000);
         if (fp.isEmpty()) {
             m_fpStatus->setText(QStringLiteral("fprintd is not installed or not running."));
         } else if (fp.contains(QStringLiteral("no fingers enrolled"), Qt::CaseInsensitive)) {
