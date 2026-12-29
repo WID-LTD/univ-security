@@ -11,7 +11,7 @@ from .capture import capture_frames, enroll_capture
 from .config import Policy
 from .gallery import Gallery, GalleryError
 from .platforms import Camera, get_illumination
-from .vision import FaceEngine, cosine, select_primary_face
+from .vision import FaceEngine, cosine, geometry_distance, landmark_geometry, select_primary_face
 
 MESSAGES = {
     "verified": "Facial Scan verified.",
@@ -87,7 +87,9 @@ class AuthEngine:
                 dets = self.engine.detect(fr)
                 if not dets:
                     continue
-                det = dets[0]
+                det = select_primary_face(dets, fr.shape[1], fr.shape[0])
+                if det is None:
+                    continue
                 q = self.engine.face_quality(fr, det)
                 if not q["ok"] or q["size"] < self.policy.min_face_px * 1.2:
                     continue
@@ -103,18 +105,27 @@ class AuthEngine:
             records: list[dict] = []
             best_aligned = None
             real_embs: list[np.ndarray] = []
+            geom_best = None
             for sharp, fr, det in chosen:
                 aligned = self.engine.align(fr, det.landmarks)
                 emb = self.engine.embed(aligned)
+                geom = landmark_geometry(det.landmarks)
+                if geom_best is None:
+                    geom_best = geom
                 real_embs.append(emb)
                 if best_aligned is None:
                     best_aligned = aligned
-                records.append({"embedding": emb.tolist(), "condition": condition, "source": "enroll_real"})
+                records.append({"embedding": emb.tolist(), "condition": condition,
+                                "source": "enroll_real",
+                                "geometry": geom.tolist()})
             sim_count = 0
             if simulate and best_aligned is not None:
                 for tag, var in self.engine.simulate_variants(best_aligned):
                     emb = self.engine.embed(var)
-                    records.append({"embedding": emb.tolist(), "condition": tag, "source": "enroll_sim"})
+                    rec = {"embedding": emb.tolist(), "condition": tag, "source": "enroll_sim"}
+                    if geom_best is not None:
+                        rec["geometry"] = geom_best.tolist()
+                    records.append(rec)
                     sim_count += 1
             try:
                 g = self.gallery.enroll(user, records, append=append, condition=condition)
@@ -167,6 +178,7 @@ class AuthEngine:
             best_meta = None
             saw_face = False
             saw_noisy_dark = False
+            geometry_blocked = False
             mode = "normal"
             infer_ms = 0.0
 
@@ -232,10 +244,16 @@ class AuthEngine:
                             aligned = self.engine.align(frame, det.landmarks)
                             emb = self.engine.embed(aligned)
                             probs = self.engine.liveness_probs(frame, (det.x, det.y, det.w, det.h))
+                            geom = landmark_geometry(det.landmarks)
                         except Exception:
                             continue
                         infer_ms += (time.monotonic() - t_inf) * 1000.0
                         real = float(probs[1])
+                        geom_dist = self.gallery.geometry_distance(gallery, geom)
+                        if geom_dist is not None and geom_dist > self.policy.geometry_max_dist:
+                            # Eye/nose/mouth layout does not match the enrolled person.
+                            geometry_blocked = True
+                            continue
                         m = self.gallery.match(gallery, emb)
                         if m["sim"] > max_sim:
                             max_sim = m["sim"]
@@ -245,6 +263,7 @@ class AuthEngine:
                                 "adaptive_max": round(m["adaptive_max"], 4),
                                 "best_source": m.get("source"),
                                 "best_condition": m.get("condition"),
+                                "geometry_dist": None if geom_dist is None else round(geom_dist, 4),
                                 "liveness": {"print": round(float(probs[0]), 4),
                                              "real": round(real, 4),
                                              "replay": round(float(probs[2]), 4)},
@@ -300,11 +319,11 @@ class AuthEngine:
 
             timings["infer_ms"] = round(infer_ms, 1)
             timings["total_ms"] = round((time.monotonic() - t0) * 1000.0, 1)
-            if not saw_face:
+            if not saw_face and not geometry_blocked:
                 status = "too_dark" if (saw_noisy_dark or mode == "dark") else "no_face"
             elif liveness_blocked:
                 status = "liveness_failed"
-            elif saw_face and max_sim >= 0:
+            elif saw_face or geometry_blocked:
                 status = "not_recognized"
             else:
                 status = "no_face"

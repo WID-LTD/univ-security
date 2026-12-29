@@ -116,12 +116,21 @@ class Gallery:
                 emb = [float(x) for x in r["embedding"]]
                 if len(emb) != 512:
                     raise GalleryError("embedding must be 512-d")
-                g["anchors"].append({
+                rec = {
                     "emb": emb,
                     "condition": str(r.get("condition", condition)),
                     "source": str(r.get("source", "enroll")),
                     "ts": _now(),
-                })
+                }
+                geom = r.get("geometry")
+                if isinstance(geom, (list, tuple)) and len(geom) == 8:
+                    try:
+                        vals = [float(x) for x in geom]
+                        if all(np.isfinite(vals)):
+                            rec["geometry"] = vals
+                    except (TypeError, ValueError):
+                        pass
+                g["anchors"].append(rec)
             # bound anchor growth but keep all real captures; cap simulated to avoid bloat
             g["anchors"] = g["anchors"][-64:]
             self.save(username, g)
@@ -148,6 +157,23 @@ class Gallery:
                             "condition": rec.get("condition"), "index": i}
         best["anchor_max"] = max(anchor_sims) if anchor_sims else -1.0
         best["adaptive_max"] = max(adaptive_sims) if adaptive_sims else -1.0
+        return best
+
+    def geometry_distance(self, gallery: dict, geom) -> float | None:
+        """Minimum RMS distance from query eye/nose/mouth geometry to enrolled anchors."""
+        if geom is None:
+            return None
+        q = np.asarray(geom, dtype=np.float64).reshape(-1)
+        if q.size != 8 or not np.all(np.isfinite(q)):
+            return None
+        best = None
+        for rec in gallery.get("anchors", []):
+            g = rec.get("geometry")
+            if not isinstance(g, list) or len(g) != 8:
+                continue
+            d = float(np.sqrt(np.mean((q - np.asarray(g, dtype=np.float64)) ** 2)))
+            if best is None or d < best:
+                best = d
         return best
 
     # -- adaptive memory --------------------------------------------------

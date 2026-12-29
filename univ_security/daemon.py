@@ -231,11 +231,20 @@ class AuthServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
                 n = sum(v * v for v in vals) ** 0.5
                 if n < 0.5:
                     return {"ok": False, "status": "bad_request", "message": "zero embedding"}
-                clean.append({
+                rec = {
                     "embedding": [v / n for v in vals],
                     "condition": str(r.get("condition", "plain"))[:32],
                     "source": str(r.get("source", "gui_real"))[:32],
-                })
+                }
+                geom = r.get("geometry")
+                if isinstance(geom, list) and len(geom) == 8:
+                    try:
+                        gvals = [float(x) for x in geom]
+                        if all(_math.isfinite(x) for x in gvals):
+                            rec["geometry"] = gvals
+                    except (TypeError, ValueError):
+                        pass
+                clean.append(rec)
             condition = str(req.get("condition", "plain"))[:32]
             append = bool(req.get("append", False))
             try:

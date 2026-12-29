@@ -248,6 +248,50 @@ def cosine(a: np.ndarray, b: np.ndarray) -> float:
     return float(np.dot(a, b))
 
 
+def landmark_geometry(landmarks: np.ndarray) -> np.ndarray:
+    """Eye / nose / mouth-corner geometric ratios in an eye-aligned frame.
+
+    Features (all normalized by the inter-ocular distance so they are invariant to
+    camera distance):
+      nose x/y, mouth-centre x/y, mouth width, mouth tilt, eye-line tilt,
+      nose-to-mouth vertical distance.
+    Stored alongside the 512-d embedding at enrollment and checked at verification
+    as a secondary identity guard (eyes, nose, mouth layout).
+    """
+    p = np.asarray(landmarks, dtype=np.float64).reshape(5, 2)
+    re, le, nose, rm, lm = p
+    eye_mid = (re + le) / 2.0
+    ex = le - re
+    inter = float(np.linalg.norm(ex)) + 1e-6
+    ex = ex / inter
+    ey = np.array([-ex[1], ex[0]], dtype=np.float64)
+    if ey[1] < 0:
+        ey = -ey
+
+    def coords(v):
+        d = v - eye_mid
+        return float(np.dot(d, ex) / inter), float(np.dot(d, ey) / inter)
+
+    nx, ny = coords(nose)
+    rmx, rmy = coords(rm)
+    lmx, lmy = coords(lm)
+    mx, my = (rmx + lmx) / 2.0, (rmy + lmy) / 2.0
+    mouth_w = float(np.linalg.norm(lm - rm) / inter)
+    mouth_tilt = float((lm[1] - rm[1]) / inter)
+    eye_tilt = float((le[1] - re[1]) / inter)
+    nose_to_mouth = my - ny
+    return np.array([nx, ny, mx, my, mouth_w, mouth_tilt, eye_tilt, nose_to_mouth], dtype=np.float32)
+
+
+def geometry_distance(a: np.ndarray, b: np.ndarray) -> float:
+    """Root-mean-square difference of geometry feature vectors."""
+    a = np.asarray(a, dtype=np.float64).reshape(-1)
+    b = np.asarray(b, dtype=np.float64).reshape(-1)
+    if a.size != b.size:
+        return 99.0
+    return float(np.sqrt(np.mean((a - b) ** 2)))
+
+
 def select_primary_face(dets: list[Detection], frame_w: int, frame_h: int) -> Detection | None:
     """Pick the single user looking straight at the camera (largest, centred, upright).
 

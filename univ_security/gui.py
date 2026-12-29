@@ -542,7 +542,7 @@ class FaceProcessWorker(QThread):
     def run(self) -> None:
         try:
             cands = []
-            from .vision import select_primary_face
+            from .vision import select_primary_face, landmark_geometry
             for fr in self.frames:
                 dets = self.engine.detect(fr)
                 det = select_primary_face(dets, fr.shape[1], fr.shape[0]) if dets else None
@@ -559,16 +559,24 @@ class FaceProcessWorker(QThread):
             chosen = cands[:5]
             records = []
             best_aligned = None
+            geom_best = None
             for _, fr, det in chosen:
                 aligned = self.engine.align(fr, det.landmarks)
                 if best_aligned is None:
                     best_aligned = aligned
+                geom = landmark_geometry(det.landmarks)
+                if geom_best is None:
+                    geom_best = geom
                 emb = self.engine.embed(aligned)
-                records.append({"embedding": emb.tolist(), "condition": self.condition, "source": "gui_real"})
+                records.append({"embedding": emb.tolist(), "condition": self.condition,
+                                "source": "gui_real", "geometry": geom.tolist()})
             if best_aligned is not None:
                 for tag, var in self.engine.simulate_variants(best_aligned):
                     emb = self.engine.embed(var)
-                    records.append({"embedding": emb.tolist(), "condition": tag, "source": "gui_sim"})
+                    rec = {"embedding": emb.tolist(), "condition": tag, "source": "gui_sim"}
+                    if geom_best is not None:
+                        rec["geometry"] = geom_best.tolist()
+                    records.append(rec)
             self.done.emit(records, "")
         except Exception as exc:
             self.done.emit([], f"Processing failed: {exc}")

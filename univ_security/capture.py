@@ -4,6 +4,7 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass, field
 
+import cv2
 import numpy as np
 
 from .platforms import Camera
@@ -46,23 +47,36 @@ def capture_frames(cam: Camera, illum, deadline: float) -> CaptureResult:
                     cam.set_manual(exposure=320, gain=8)
                     frames.extend(cam.grab(3, deadline))
                 res.frames = frames
-        elif st["clipped"] > 0.04 or st["mean"] > 225.0:
+        elif st["clipped"] > 0.02 or st["mean"] > 215.0 or st["p95"] >= 252.0:
             res.mode = "glare"
-            # Manual bracket: minimum exposure / gain 1, then slightly longer
+            # Strong-light strategy: gain 1, manual bracket from the sensor minimum
+            # (0.9 ms) upward; discard settle frames after each exposure change.
             frames: list[np.ndarray] = []
-            for exp in (9, 22, 55):
-                if time.monotonic() >= deadline:
+            for exp in (9, 14, 24, 45, 90):
+                if time.monotonic() >= deadline - 0.15:
                     break
                 cam.set_manual(exposure=exp, gain=1)
+                cam.v4l2_set(brightness=-16, contrast=-8, saturation=0)
+                cam.grab(2, deadline)          # let exposure settle
                 got = cam.grab(2, deadline)
                 if got:
-                    frames.append(got[-1])
-            # also make the clipped probe available as a last resort
+                    frames.extend(got)
+            # Gamma-compressed copies of the darkest frames help detection/embedding
+            # when highlights are still partly clipped.
+            for f in list(frames[:4]):
+                gray = cv2.cvtColor(f, cv2.COLOR_BGR2GRAY)
+                if float((gray >= 248).mean()) > 0.05:
+                    g = np.clip(255.0 * np.power(f.astype(np.float32) / 255.0, 1.8), 0, 255).astype(np.uint8)
+                    frames.append(g)
+            # restore neutral image controls for later attempts
+            cam.v4l2_set(brightness=0, contrast=0, saturation=64)
+            # clipped probe as a last resort
             frames.append(probe)
             res.frames = frames
         else:
             res.mode = "normal"
             cam.set_manual(exposure=90, gain=2)
+            cam.v4l2_set(brightness=0, contrast=0, saturation=64)
             time.sleep(0.02)
             frames = cam.grab(5, deadline)
             if not frames:

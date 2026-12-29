@@ -25,14 +25,16 @@ MODEL_FILES = {
 class Policy:
     """Authentication policy. All thresholds are conservative defaults."""
 
-    match_threshold: float = 0.36
+    match_threshold: float = 0.50
     # A face whose anti-spoof "real" probability is below this is rejected.
-    liveness_threshold: float = 0.50
+    liveness_threshold: float = 0.70
+    # Eye/nose/mouth landmark geometry consistency (normalized eye-distance units)
+    geometry_max_dist: float = 0.20
     # Adaptive (aging / accessory) memory
     max_adaptive_slots: int = 8
     adaptive_interval_hours: float = float(os.environ.get("UNIV_ADAPTIVE_INTERVAL_H", "12"))
-    adaptive_min_confidence: float = 0.45
-    adaptive_drift_floor: float = 0.20
+    adaptive_min_confidence: float = 0.65
+    adaptive_drift_floor: float = 0.30
     adaptive_novelty_max_sim: float = 0.96
     # Rate limiting: face-only non-matches
     max_face_failures: int = 5
