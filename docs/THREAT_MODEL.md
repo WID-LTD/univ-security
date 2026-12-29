@@ -24,7 +24,7 @@
 
 ## Residual risks (accepted, documented honestly)
 - **RGB-only webcam** with no IR/depth: high-quality video replay, 3D masks, or a determined look-alike may pass. MiniFASNet is a passive 2D CNN and is not certified PAD.
-- **Screen-flash structured photometric liveness** currently runs only in the visible setup wizard and Light Lab; active pattern display at the lock screen is not enabled and needs Plasma 6.8 theming/full evaluation. The light stage covers the screen (window/cursor visible), not the whole room.
+- **Screen-flash structured photometric liveness** currently runs only in the visible setup wizard and Light Lab; the dark-room setup preview additionally raises panel backlight to max and shows a white ring light around the screen. Active pattern display at the lock screen is not enabled and needs Plasma 6.8 theming/full evaluation; the lock-screen scan only raises the panel backlight to max and restores it. The light stage covers the screen (window/cursor visible), not the whole room.
 - **Mesh/geometry coverage**: existing enrollments created before the mesh update have no geometry or mesh packet; re-enroll Facial Scan in Settings to activate the geometry + dense-mesh guard. Mesh + geometry thresholds need validation on real held-out captures across lighting conditions.
 - **Fingerprint**: community `libfprint` driver disables the Goodix TLS pairing (zeroed PSK) and is experimental; convenience-tier. Firmware initialization carries a small brick risk.
 - **Face unlock is not enabled on `sudo`, polkit admin prompts, or root** by default.

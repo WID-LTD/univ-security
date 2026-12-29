@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -10,7 +11,7 @@ import cv2
 import numpy as np
 
 from .light_edit import apply_local_edits
-from .platforms import Camera
+from .platforms import Camera, IlluminationLease
 from .vision import FaceEngine
 
 
@@ -52,8 +53,18 @@ def _load_profiles(profiles_path, user: str | None) -> list[dict]:
     return good
 
 
+@contextmanager
+def _boost_scope(illum, session):
+    """Use a shared scan-long brightness lease when supplied, else a one-shot boost."""
+    if session is not None:
+        yield session.boost()
+    else:
+        with illum.boost() as info:
+            yield info
+
+
 def capture_frames(cam: Camera, illum, deadline: float, user: str | None = None,
-                   profiles_path=None) -> CaptureResult:
+                   profiles_path=None, boost_session=None) -> CaptureResult:
     """Probe the scene and capture frames with exposure/illumination strategy.
 
     Tuned scenarios saved from the Light Lab dashboard are automatically used as
@@ -78,20 +89,53 @@ def capture_frames(cam: Camera, illum, deadline: float, user: str | None = None,
             res.mode = "dark"
             saved = next((p for p in profiles if p.get("light_class") == "dark"), None)
             edits = saved.get("local_edits") if saved else None
-            with illum.boost() as info:
+            with _boost_scope(illum, boost_session) as info:
                 res.boost = dict(info)
+                frames: list[np.ndarray] = []
                 if saved:
                     cam.set_manual(exposure=int(saved.get("exposure") or 220), gain=int(saved.get("gain") or 6))
                     cam.v4l2_set(brightness=int(saved.get("brightness") or 0), contrast=int(saved.get("contrast") or 0),
                                  saturation=64, backlight_compensation=0)
-                    time.sleep(0.08)
-                    frames = cam.grab(5, deadline)
+                    if time.monotonic() < deadline - 0.08:
+                        time.sleep(0.06)
+                    frames = cam.grab(4, deadline)
                 else:
-                    cam.set_manual(exposure=220, gain=6)
-                    time.sleep(0.08)
-                    frames = cam.grab(5, deadline)
-                    if time.monotonic() < deadline - 0.15:
-                        cam.set_manual(exposure=320, gain=8)
+                    # After raising the panel to max, let auto exposure re-meter:
+                    # a jump from minimum to full backlight can either illuminate
+                    # the face enough or briefly overexpose while AE adapts.
+                    cam.set_auto()
+                    cam.grab(2, deadline)
+                    settle = cam.grab(2, deadline)
+                    if settle:
+                        frames.extend(settle)
+                    lit_st = FaceEngine.luma_stats(frames[-1]) if frames else {"center": 0.0, "p95": 0.0, "clipped": 0.0}
+                    if (lit_st["clipped"] > 0.06 or lit_st["center"] > 200.0 or
+                            lit_st["p95"] > 245.0):
+                        # Let AE pull down after the panel brightness jump.
+                        if time.monotonic() < deadline - 0.12:
+                            cam.set_auto()
+                            cam.grab(2, deadline)
+                            adjusted = cam.grab(2, deadline)
+                            if adjusted:
+                                frames.extend(adjusted)
+                                lit_st = FaceEngine.luma_stats(adjusted[-1])
+                    if lit_st["center"] < 68.0 or lit_st["p95"] < 104.0:
+                        # Still dark even at full panel brightness: bracket high
+                        # exposure/gain manually so the face gets real photons.
+                        for exp, gain in ((200, 5), (340, 8), (580, 8)):
+                            if time.monotonic() >= deadline - 0.12:
+                                break
+                            cam.set_manual(exposure=exp, gain=gain)
+                            time.sleep(0.04)
+                            got = cam.grab(2, deadline)
+                            if not got:
+                                break
+                            frames.extend(got)
+                            gst = FaceEngine.luma_stats(got[-1])
+                            if gst["center"] > 125.0 and gst["p95"] > 175.0:
+                                break
+                    elif time.monotonic() < deadline - 0.10:
+                        # Properly illuminated after boost: collect a few more auto frames.
                         frames.extend(cam.grab(3, deadline))
                 if edits:
                     frames = [apply_local_edits(f, edits) for f in frames]
@@ -227,20 +271,24 @@ def enroll_capture(cam: Camera, illum, duration_s: float = 3.0, max_frames: int 
     if probe:
         st = FaceEngine.luma_stats(probe[-1])
         dark = st["center"] < 38.0 or st["p95"] < 70.0
-    ctx = illum.boost() if dark else None
+    lease = IlluminationLease(illum) if dark else None
+    if lease is not None:
+        lease.boost()
     try:
-        if ctx is not None:
-            ctx.__enter__()
         deadline = time.monotonic() + duration_s
+        manual = False
         while time.monotonic() < deadline and len(frames) < max_frames:
             f = cam.read()
             if f is not None:
                 frames.append(f)
+                if dark and not manual and len(frames) >= 8:
+                    cur = FaceEngine.luma_stats(frames[-1])
+                    if cur["center"] < 45.0 or cur["p95"] < 75.0:
+                        cam.set_manual(exposure=360, gain=8)
+                        manual = True
+                        time.sleep(0.04)
             time.sleep(0.02)
     finally:
-        if ctx is not None:
-            try:
-                ctx.__exit__(None, None, None)
-            except Exception:
-                pass
+        if lease is not None:
+            lease.restore()
     return frames

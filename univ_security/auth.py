@@ -10,8 +10,8 @@ import numpy as np
 from .capture import capture_frames, enroll_capture
 from .config import Policy
 from .gallery import Gallery, GalleryError
-from .light_edit import relight_face
-from .platforms import Camera, get_illumination
+from .light_edit import gamma_lift, relight_face
+from .platforms import Camera, IlluminationLease, get_illumination
 from .vision import FaceEngine, cosine, geometry_distance, landmark_geometry, select_primary_face
 
 MESSAGES = {
@@ -85,18 +85,18 @@ class AuthEngine:
                 return self._result(user, False, "camera_error", detail=str(exc))
             candidates: list[tuple[float, np.ndarray, object]] = []
             for fr in frames:
-                dets = self.engine.detect(fr)
+                work, dets, _method = self.engine.detect_best(fr, thorough=False)
                 if not dets:
                     continue
-                det = select_primary_face(dets, fr.shape[1], fr.shape[0])
+                det = select_primary_face(dets, work.shape[1], work.shape[0])
                 if det is None:
                     continue
-                q = self.engine.face_quality(fr, det)
+                q = self.engine.face_quality(work, det)
                 if not q["ok"] or q["size"] < self.policy.min_face_px * 1.2:
                     continue
                 if q["luma"] < 18 or q["sharpness"] < 5.0:
                     continue
-                candidates.append((q["sharpness"], fr, det))
+                candidates.append((q["sharpness"], work, det))
             if not candidates:
                 return self._result(user, False, "no_face",
                                     detail=f"captured {len(frames)} frames, no usable face")
@@ -232,6 +232,8 @@ class AuthEngine:
                                     "ok": False, "status": "camera_error"})
                 return self._result(user, False, "camera_error", detail=str(exc))
 
+            boost_lease = IlluminationLease(self.illumination)
+            boosted = False
             try:
                 # One-shot for normal services; for KDE lock-screen biometric slots keep
                 # scanning internally (retry cycles) until the budget is spent.
@@ -239,7 +241,10 @@ class AuthEngine:
                     cycle_deadline = deadline if not is_lock else min(deadline, time.monotonic() + 2.2)
                     try:
                         cap = capture_frames(cam, self.illumination, cycle_deadline, user=user,
-                                             profiles_path=self.gallery.data_dir / "light_lab.json")
+                                             profiles_path=self.gallery.data_dir / "light_lab.json",
+                                             boost_session=boost_lease)
+                        if cap.boost.get("changed"):
+                            boosted = True
                     except Exception as exc:
                         if not is_lock:
                             self.gallery.audit({"event": "authenticate", "user": user,
@@ -279,21 +284,30 @@ class AuthEngine:
                         min_sharp = 3.0 if mode in ("dark", "backlit") else 6.0
                         if q["sharpness"] < min_sharp:
                             continue
-                        if q["luma"] < 12.0 and mode != "backlit":
+                        min_luma = 6.0 if mode in ("dark", "backlit") else 12.0
+                        if q["luma"] < min_luma:
                             saw_noisy_dark = True
                             continue
                         saw_face = True
-                        # Virtual fill light: locate the face, reduce bright background /
-                        # reflection light around it, and lift the face with a feathered
-                        # mask (the software version of pointing surrounding light at it).
+                        # Low-light rescue: lift shadows first (gamma) so the face
+                        # pixels are no longer crushed near black, then apply the
+                        # virtual fill light with a larger gain cap on very dim faces.
                         relit = False
                         fill_info = {}
                         if q["luma"] < 125.0:
                             try:
-                                work_frame, fill_info = relight_face(
+                                if q["luma"] < 46.0:
+                                    gamma = 0.56 if q["luma"] < 24.0 else 0.72
+                                    work_frame = gamma_lift(work_frame, gamma)
+                                    fill_info = {"applied": True, "gamma": gamma, "stage": "shadow_lift"}
+                                    q = self.engine.face_quality(work_frame, det)
+                                gain_cap = 6.0 if q["luma"] < 52.0 else 3.2
+                                work_frame, rfill = relight_face(
                                     work_frame, (det.x, det.y, det.w, det.h),
-                                    target_luma=108.0, max_gain=3.2)
-                                relit = bool(fill_info.get("applied"))
+                                    target_luma=108.0, max_gain=gain_cap)
+                                if rfill.get("applied"):
+                                    fill_info = {**fill_info, **rfill}
+                                    relit = True
                                 q = self.engine.face_quality(work_frame, det)
                             except Exception:
                                 pass
@@ -376,6 +390,7 @@ class AuthEngine:
                                     best_view=view_tag, color_cast=cinfo.get("cast"),
                                     mesh_dist=None if mesh_dist is None else round(float(mesh_dist), 4),
                                     mesh_enrolled=mesh_enrolled,
+                                    illumination_boosted=boosted,
                                 )
                                 self.gallery.audit({"event": "authenticate", "user": user,
                                                     "service": service, "ok": True, "status": "verified",
@@ -396,6 +411,10 @@ class AuthEngine:
                         break
                     # Lock slot: reset per-cycle status flags for the next look and try again.
             finally:
+                try:
+                    boost_lease.restore()
+                except Exception:
+                    pass
                 try:
                     cam.close()
                 except Exception:
@@ -424,4 +443,5 @@ class AuthEngine:
                 "timings_ms": timings,
             })
             return self._result(user, False, status, mode=mode,
-                                timings_ms=timings, **(best_meta or {}))
+                                timings_ms=timings, illumination_boosted=boosted,
+                                **(best_meta or {}))

@@ -177,26 +177,56 @@ class FaceEngine:
         colour cast a grey-world corrected view is added. Matching takes the
         best score across the enrolled anchors and these query views.
         """
-        from .light_edit import normalize_color_cast, relight_face
+        from .light_edit import gamma_lift, normalize_color_cast, relight_face
 
         q = self.face_quality(frame_bgr, det)
+        luma = float(q.get("luma", 0.0))
         raw = self.align(frame_bgr, det.landmarks)
         views: list[tuple[str, np.ndarray, np.ndarray]] = [("raw", raw, self.embed(raw))]
         work = frame_bgr
         fill: dict = {}
-        if relight and float(q.get("luma", 0.0)) < 125.0:
+        # Very dim frames: lift shadows first so the image feeding ArcFace is
+        # actually usable, instead of multiplying near-black noise by a small
+        # capped gain. The raw view stays available for matching too.
+        if luma < 58.0:
             try:
-                work, fill = relight_face(work, (det.x, det.y, det.w, det.h),
-                                          target_luma=target_luma, max_gain=3.2)
+                gamma = 0.56 if luma < 26.0 else 0.72
+                gamma_frame = gamma_lift(frame_bgr, gamma)
+                g_aligned = self.align(gamma_frame, det.landmarks)
+                views.append(("gamma_dark", g_aligned, self.embed(g_aligned)))
+                work = gamma_frame
+                fill = {"applied": True, "gamma": gamma, "stage": "shadow_lift"}
+                q = self.face_quality(work, det)
+                luma = float(q.get("luma", luma))
             except Exception:
                 work, fill = frame_bgr, {}
+        if relight and luma < 125.0:
+            try:
+                gain_cap = 6.0 if luma < 52.0 else 3.2
+                work, rfill = relight_face(work, (det.x, det.y, det.w, det.h),
+                                           target_luma=target_luma, max_gain=gain_cap)
+                if rfill.get("applied"):
+                    fill = {**fill, **rfill}
+                else:
+                    work = work if fill.get("applied") else frame_bgr
+            except Exception:
+                pass
         base = raw if work is frame_bgr else self.align(work, det.landmarks)
         if work is not frame_bgr and fill.get("applied"):
-            views.append(("relit", base, self.embed(base)))
+            tag = "relit" if "gain" in fill else "gamma_dark"
+            if not any(v[0] == tag for v in views):
+                views.append((tag, base, self.embed(base)))
         norm, cinfo = normalize_color_cast(base, strength=0.88)
         if cinfo.get("applied"):
             views.append(("color_norm", norm, self.embed(norm)))
-        return views, fill, q, cinfo
+        # De-duplicate views by tag, preserving the best (first) version.
+        seen_tags: set[str] = set()
+        unique = []
+        for item in views:
+            if item[0] not in seen_tags:
+                seen_tags.add(item[0])
+                unique.append(item)
+        return unique, fill, q, cinfo
 
     def face_mesh(self, frame_bgr: np.ndarray, det: Detection):
         """Return (full_frame_points, canonical_points, score) or None."""
@@ -286,6 +316,10 @@ class FaceEngine:
         out.append(("sim_dark", noisy(dark1, 4.0)))
         dark2 = 255.0 * np.power(np.clip(img / 255.0, 0, 1), 1.45) * 0.14
         out.append(("sim_dark_deep", noisy(dark2, 6.0)))
+        # Dark ambient light lifted by a phone/laptop screen: shadows raised
+        # more than highlights, keeping the face usable for recognition.
+        screen_dark = 255.0 * np.power(np.clip(img / 255.0, 0, 1), 0.72) * 0.52
+        out.append(("sim_dark_screen", noisy(screen_dark, 3.0)))
 
         # glare / over-exposure approximations (gain + clipping + loss of contrast)
         for tag, gain in (("sim_glare_mid", 1.7), ("sim_glare_high", 2.6)):

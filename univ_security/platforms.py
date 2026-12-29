@@ -174,42 +174,120 @@ class Camera:
 # ---------------------------------------------------------------------------
 
 class LinuxIllumination:
-    def __init__(self) -> None:
-        self._dir = None
-        for d in sorted(glob.glob("/sys/class/backlight/*")):
-            if os.access(Path(d) / "brightness", os.W_OK) or os.geteuid() == 0:
-                self._dir = d
-                break
+    """Control the laptop display backlight.
 
+    The daemon starts before the i915/backlight device may exist, so the sysfs
+    node is discovered lazily on every operation instead of once in __init__.
+    Root writes sysfs directly; a normal desktop GUI process falls back to
+    systemd-logind's SetBrightness on its active session (no polkit prompt).
+    """
+
+    def __init__(self) -> None:
+        self._dir: str | None = None
+        self._name: str | None = None
+
+    # -- discovery --------------------------------------------------------
+    @staticmethod
+    def _devices() -> list[str]:
+        try:
+            return sorted(d for d in glob.glob("/sys/class/backlight/*")
+                          if (Path(d) / "max_brightness").exists())
+        except Exception:
+            return []
+
+    def _discover(self) -> bool:
+        devs = self._devices()
+        if not devs:
+            self._dir = None
+            self._name = None
+            return False
+        if self._dir not in devs:
+            preferred = None
+            if os.geteuid() == 0:
+                preferred = devs[0]
+            else:
+                for d in devs:
+                    if os.access(Path(d) / "brightness", os.W_OK):
+                        preferred = d
+                        break
+            self._dir = preferred or devs[0]
+            self._name = Path(self._dir).name
+        elif not self._name:
+            self._name = Path(self._dir).name
+        return True
+
+    def _ensure(self) -> bool:
+        if self._dir and (Path(self._dir) / "max_brightness").exists():
+            return True
+        return self._discover()
+
+    def _sysfs_writable(self) -> bool:
+        return bool(self._dir) and (os.geteuid() == 0 or
+                                    os.access(Path(self._dir) / "brightness", os.W_OK))
+
+    @staticmethod
+    def _logind_set(name: str, value: int) -> bool:
+        exe = shutil.which("busctl") or "/usr/bin/busctl"
+        if not os.path.exists(exe):
+            return False
+        try:
+            r = subprocess.run(
+                [exe, "call", "org.freedesktop.login1",
+                 "/org/freedesktop/login1/session/auto",
+                 "org.freedesktop.login1.Session", "SetBrightness",
+                 "ssu", "backlight", name, str(int(value))],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2)
+            return r.returncode == 0
+        except Exception:
+            return False
+
+    # -- public API -------------------------------------------------------
     def available(self) -> bool:
-        return self._dir is not None
+        if not self._ensure():
+            return False
+        if self._sysfs_writable():
+            return True
+        # A desktop session can use systemd-logind even when sysfs is root-only.
+        return bool(shutil.which("busctl") or os.path.exists("/usr/bin/busctl"))
 
     def get(self) -> int | None:
-        if not self._dir:
+        if not self._ensure():
             return None
         try:
             return int(Path(self._dir, "brightness").read_text().strip())
         except Exception:
             return None
 
-    def set(self, value: int) -> bool:
-        if not self._dir:
-            return False
-        try:
-            maxb = int(Path(self._dir, "max_brightness").read_text().strip())
-            value = max(0, min(maxb, int(value)))
-            Path(self._dir, "brightness").write_text(str(value))
-            return True
-        except Exception:
-            return False
-
     def max_brightness(self) -> int | None:
-        if not self._dir:
+        if not self._ensure():
             return None
         try:
             return int(Path(self._dir, "max_brightness").read_text().strip())
         except Exception:
             return None
+
+    def set(self, value: int) -> bool:
+        if not self._ensure():
+            return False
+        maxb = self.max_brightness()
+        if not maxb:
+            return False
+        value = max(0, min(int(maxb), int(value)))
+        # Fast path: root or a world-writable sysfs node.
+        if self._sysfs_writable():
+            try:
+                Path(self._dir, "brightness").write_text(str(value))
+                return True
+            except Exception:
+                pass
+        # Normal user GUI: ask the active login session to set the backlight.
+        name = self._name or Path(self._dir).name
+        if self._logind_set(name, value):
+            try:
+                return int(Path(self._dir, "brightness").read_text().strip()) == value
+            except Exception:
+                return True
+        return False
 
     @contextmanager
     def boost(self):
@@ -224,6 +302,60 @@ class LinuxIllumination:
         finally:
             if changed and old is not None:
                 self.set(old)
+
+
+class IlluminationLease:
+    """Hold a max-brightness boost across several capture calls.
+
+    The authentication loop runs multiple capture cycles per lock-screen scan;
+    keeping the boost active avoids toggling the panel between cycles and gives
+    the camera continuous light for dark-frame recognition. restore() is
+    idempotent and is always called from the scan's finally block.
+    """
+
+    def __init__(self, illumination):
+        self.illumination = illumination
+        self._info: dict | None = None
+        self._old = None
+        self._changed = False
+
+    def boost(self) -> dict:
+        if self._info is not None:
+            return dict(self._info)
+        try:
+            old = self.illumination.get()
+            maxb = self.illumination.max_brightness()
+        except Exception:
+            old, maxb = None, None
+        changed = False
+        try:
+            if old is not None and maxb and old < maxb:
+                changed = bool(self.illumination.set(maxb))
+        except Exception:
+            changed = False
+        self._old, self._changed = old, changed
+        self._info = {"old": old, "max": maxb, "changed": changed}
+        return dict(self._info)
+
+    def restore(self) -> None:
+        if self._info is None:
+            return
+        old, changed = self._old, self._changed
+        self._info = None
+        self._old = None
+        self._changed = False
+        if changed and old is not None:
+            try:
+                self.illumination.set(old)
+            except Exception:
+                pass
+
+    def __enter__(self) -> "IlluminationLease":
+        self.boost()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.restore()
 
 
 class NullIllumination:

@@ -12,6 +12,7 @@
 | `/run/univ-security.disabled` | Emergency-off marker outside systemd RuntimeDirectory (PAM skips biometrics silently when present) |
 | `/usr/lib/qt6/plugins/plasma/kcms/systemsettings/kcm_univsecurity.so` | Native System Settings KCM (no app-menu entry) |
 | `~/.config/kscreenlockerrc` | `[Authenticators] Fingerprint=true` |
+| `~/.config/univ-security/fingerprints.json` | Fingerprint nicknames (0600; no biometric data) |
 | `/usr/local/bin/univ-security` | Launcher symlink |
 | `fprintd`, `libfprint-goodix-538d-git` (AUR) | Print Scan |
 

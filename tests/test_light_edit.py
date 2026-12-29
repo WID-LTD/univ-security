@@ -22,6 +22,17 @@ class LightEditTests(unittest.TestCase):
         out = sanitize_edits([{"x": 2, "y": -1, "radius": 5, "strength": 999}, "bad"])
         self.assertEqual(out, [{"x": 1.0, "y": 0.0, "radius": 0.8, "strength": 100.0}])
 
+    def test_gamma_and_relight_rescue_very_dark_face(self):
+        frame = np.full((240, 320, 3), 2, dtype=np.uint8)
+        cv2.ellipse(frame, (160, 120), (46, 60), 0, 0, 360, (10, 12, 14), -1)
+        lifted = gamma_lift(frame, 0.56)
+        out, info = relight_face(lifted, (112, 55, 96, 130), target_luma=108,
+                                 max_gain=6.0)
+        core = out[85:155, 130:190]
+        self.assertGreater(float(cv2.cvtColor(core, cv2.COLOR_BGR2GRAY).mean()), 70.0)
+        self.assertGreater(info["gain"], 1.4)
+        self.assertTrue(info["applied"])
+
     def test_relight_face_lifts_dark_face_and_tames_background(self):
         frame = np.full((240, 320, 3), 245, dtype=np.uint8)
         cv2.ellipse(frame, (160, 120), (48, 62), 0, 0, 360, (38, 42, 50), -1)
