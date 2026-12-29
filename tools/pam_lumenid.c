@@ -22,6 +22,9 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/time.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <signal.h>
 #include <poll.h>
 #include <unistd.h>
 #include <errno.h>
@@ -110,6 +113,7 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, cons
     const void *service_item = NULL;
     pam_get_item(pamh, PAM_SERVICE, &service_item);
     const char *service = service_item ? (const char *)service_item : "unknown";
+    pid_t light_pid = -1;
     if (timeout_ms < 0) {
         /* KDE noninteractive biometric slots keep retrying internally across the lock. */
         timeout_ms = (strncmp(service, "kde-", 4) == 0) ? KDE_SLOT_TIMEOUT_MS : DEFAULT_TIMEOUT_MS;
@@ -129,10 +133,21 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, cons
        Never use pam_error for an in-progress status. */
     pam_info(pamh, "Facial Scan is scanning…");
 
+    /* Illuminate the lock screen with a white border light so the face is
+       visible even in a dark room.  Runs in the user's graphical session. */
+    light_pid = fork();
+    if (light_pid == 0) {
+        /* Child: exec the overlay and run until killed by the parent. */
+        execl("/usr/local/bin/univ-security-lockscreen-light",
+              "univ-security-lockscreen-light", "on", (char *)NULL);
+        _exit(127);
+    }
+
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) {
         pam_syslog(pamh, LOG_WARNING, "pam_lumenid: socket() failed: %s", strerror(errno));
         pam_error(pamh, "Facial Scan unavailable. Enter your password.");
+        if (light_pid > 0) { kill(light_pid, SIGTERM); waitpid(light_pid, NULL, WNOHANG); }
         return PAM_AUTHINFO_UNAVAIL;
     }
     struct timeval tv;
@@ -154,6 +169,7 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, cons
         pam_syslog(pamh, LOG_WARNING, "pam_lumenid: cannot connect %s: %s", sock_path, strerror(errno));
         pam_error(pamh, "Facial Scan service is not running. Enter your password.");
         close(fd);
+        if (light_pid > 0) { kill(light_pid, SIGTERM); waitpid(light_pid, NULL, WNOHANG); }
         return PAM_AUTHINFO_UNAVAIL;
     }
 
@@ -167,6 +183,7 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, cons
         pam_syslog(pamh, LOG_WARNING, "pam_lumenid: write failed: %s", strerror(errno));
         pam_error(pamh, "Facial Scan unavailable. Enter your password.");
         close(fd);
+        if (light_pid > 0) { kill(light_pid, SIGTERM); waitpid(light_pid, NULL, WNOHANG); }
         return PAM_AUTHINFO_UNAVAIL;
     }
 
@@ -189,6 +206,7 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, cons
     if (total == 0) {
         pam_syslog(pamh, LOG_WARNING, "pam_lumenid: empty/timeout daemon reply");
         pam_error(pamh, "Facial Scan timed out. Enter your password.");
+        if (light_pid > 0) { kill(light_pid, SIGTERM); waitpid(light_pid, NULL, WNOHANG); }
         /* Keep the KDE biometric slot armed instead of retiring it for this lock. */
         return strncmp(service, "kde-", 4) == 0 ? PAM_AUTH_ERR : PAM_AUTHINFO_UNAVAIL;
     }
@@ -203,6 +221,7 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, cons
     int is_kde_bio = (strncmp(service, "kde-", 4) == 0);
     if (ok) {
         pam_syslog(pamh, LOG_INFO, "pam_lumenid: verified user=%s service=%s", user, service);
+        if (light_pid > 0) { kill(light_pid, SIGTERM); waitpid(light_pid, NULL, WNOHANG); }
         return PAM_SUCCESS;
     }
 
@@ -216,8 +235,15 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, cons
                        strcmp(status, "no_response") == 0 ||
                        strcmp(status, "forbidden") == 0 ||
                        strcmp(status, "bad_request") == 0);
-    if (unavailable) return PAM_AUTHINFO_UNAVAIL;
-    if (is_kde_bio) return PAM_AUTH_ERR;       /* keep biometric slot armed */
+    if (unavailable) {
+        if (light_pid > 0) { kill(light_pid, SIGTERM); waitpid(light_pid, NULL, WNOHANG); }
+        return PAM_AUTHINFO_UNAVAIL;
+    }
+    if (is_kde_bio) {
+        if (light_pid > 0) { kill(light_pid, SIGTERM); waitpid(light_pid, NULL, WNOHANG); }
+        return PAM_AUTH_ERR;       /* keep biometric slot armed */
+    }
+    if (light_pid > 0) { kill(light_pid, SIGTERM); waitpid(light_pid, NULL, WNOHANG); }
     return PAM_AUTHINFO_UNAVAIL;               /* let password/fingerprint run */
 }
 

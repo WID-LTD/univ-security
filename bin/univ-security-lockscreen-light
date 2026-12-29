@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+"""Show/hide a fullscreen white border overlay for lock screen facial scan.
+
+Usage:
+    univ-security-lockscreen-light on   # show the white border overlay (blocks until killed)
+    univ-security-lockscreen-light off  # hide any running overlay
+
+Used by pam_lumenid.so during KDE lock-screen Facial Scan authentication so
+the face is illuminated even in a dark room.  The window is input-transparent
+so clicks pass through to the lock screen underneath.
+"""
+from __future__ import annotations
+
+import os
+import signal
+import sys
+
+from PyQt6.QtCore import Qt
+from PyQt6.QtGui import QBrush, QColor, QPainter
+from PyQt6.QtWidgets import QApplication, QWidget
+
+PID_FILE = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/run/user/1000"),
+                        "univ-security-lockscreen-light.pid")
+
+
+class LockScreenLight(QWidget):
+    def __init__(self):
+        super().__init__(None, Qt.WindowType.FramelessWindowHint |
+                         Qt.WindowType.WindowStaysOnTopHint |
+                         Qt.WindowType.Tool |
+                         Qt.WindowType.WindowTransparentForInput)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setStyleSheet("background: transparent;")
+        self.color = QColor(255, 255, 255)
+
+    def show_overlay(self) -> None:
+        screen = QApplication.primaryScreen()
+        if screen is not None:
+            self.setGeometry(screen.geometry())
+            try:
+                handle = self.windowHandle()
+                if handle is not None:
+                    handle.setScreen(screen)
+            except Exception:
+                pass
+        self.showFullScreen()
+        self.raise_()
+        self.update()
+
+    def hide_overlay(self) -> None:
+        try:
+            self.hide()
+            self.close()
+        except Exception:
+            pass
+
+    def paintEvent(self, event) -> None:
+        w, h = self.width(), self.height()
+        if w <= 0 or h <= 0:
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+        p.fillRect(self.rect(), QColor(0, 0, 0, 0))
+        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+        thickness = max(30.0, min(w, h) * 0.085)
+        bar_alpha = 235
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QBrush(QColor(self.color.red(), self.color.green(),
+                                 self.color.blue(), bar_alpha)))
+        p.drawRect(QRectF(0, 0, w, thickness))          # top
+        p.drawRect(QRectF(0, h - thickness, w, thickness))  # bottom
+        p.drawRect(QRectF(0, 0, thickness, h))          # left
+        p.drawRect(QRectF(w - thickness, 0, thickness, h))  # right
+        # Soft inner glow so light falls off toward the center.
+        inner = thickness * 0.55
+        glow = QColor(255, 255, 255, 45)
+        p.setBrush(QBrush(glow))
+        p.drawRect(QRectF(inner, inner, max(0.0, w - inner * 2.0), inner))
+        p.drawRect(QRectF(inner, h - inner, max(0.0, w - inner * 2.0), inner))
+        p.drawRect(QRectF(inner, inner, inner, max(0.0, h - inner * 2.0)))
+        p.drawRect(QRectF(w - inner, inner, inner, max(0.0, h - inner * 2.0)))
+        p.end()
+
+
+def cmd_on() -> int:
+    app = QApplication(sys.argv)
+    overlay = LockScreenLight()
+    try:
+        with open(PID_FILE, "w", encoding="utf-8") as fh:
+            fh.write(str(os.getpid()))
+    except Exception:
+        pass
+    overlay.show_overlay()
+    # Run until killed (SIGTERM from "off" command or the PAM module).
+    app.exec()
+    return 0
+
+
+def cmd_off() -> int:
+    try:
+        with open(PID_FILE, "r", encoding="utf-8") as fh:
+            pid = int(fh.read().strip())
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            pass
+    except (FileNotFoundError, ValueError):
+        pass
+    try:
+        os.unlink(PID_FILE)
+    except FileNotFoundError:
+        pass
+    return 0
+
+
+def main() -> int:
+    if len(sys.argv) < 2 or sys.argv[1] not in ("on", "off"):
+        print("Usage: univ-security-lockscreen-light on|off", file=sys.stderr)
+        return 2
+    if sys.argv[1] == "on":
+        return cmd_on()
+    return cmd_off()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

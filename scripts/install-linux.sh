@@ -50,6 +50,7 @@ systemctl restart univ-security.service
 
 echo "== 5. Launcher + native System Settings KCM page (same window, no separate app entry) =="
 ln -sf "$ROOT/bin/univ-security" /usr/local/bin/univ-security
+ln -sf "$ROOT/bin/univ-security-lockscreen-light" /usr/local/bin/univ-security-lockscreen-light
 # remove stale standalone/external entries if upgrading from an older layout
 rm -f /usr/share/applications/univ-security.desktop \
       /usr/share/plasma/systemsettings/externalmodules/univ-security.desktop

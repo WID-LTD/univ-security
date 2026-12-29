@@ -85,7 +85,7 @@ def capture_frames(cam: Camera, illum, deadline: float, user: str | None = None,
         st = FaceEngine.luma_stats(probe)
         res.probe_stats = st
 
-        if st["mean"] < 65.0 or st["p95"] < 72.0:
+        if st["mean"] < 85.0 or st["p95"] < 95.0:
             res.mode = "dark"
             saved = next((p for p in profiles if p.get("light_class") == "dark"), None)
             edits = saved.get("local_edits") if saved else None
