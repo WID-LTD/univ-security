@@ -10,11 +10,11 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from PyQt6.QtCore import QTimer, Qt
+from PyQt6.QtCore import QRect, QTimer, Qt
 from PyQt6.QtGui import QImage, QPixmap
 from PyQt6.QtWidgets import (QApplication, QComboBox, QDoubleSpinBox, QGridLayout, QGroupBox,
                              QHBoxLayout, QLabel, QLineEdit, QMainWindow, QPushButton,
-                             QScrollArea, QSpinBox, QTableWidget, QTableWidgetItem,
+                             QScrollArea, QSlider, QSpinBox, QTableWidget, QTableWidgetItem,
                              QVBoxLayout, QWidget)
 
 from . import APP_NAME, __version__
@@ -36,6 +36,59 @@ def classify_light(st: dict) -> str:
     if st["clipped"] > 0.02 or st["mean"] > 215.0 or st["p95"] >= 252.0:
         return "glare"
     return "normal"
+
+
+class CameraView(QLabel):
+    """Preview widget that lets the user drag-select the light-metering area."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.roi = None          # (x1, y1, x2, y2) in frame pixels
+        self.on_roi = None       # callback(roi_or_None)
+        self._drag_start = None
+        self._disp_rect = None
+        self._frame_w = 640
+        self._frame_h = 480
+
+    def set_display_rect(self, disp_rect, frame_w: int, frame_h: int) -> None:
+        self._disp_rect = disp_rect
+        self._frame_w, self._frame_h = frame_w, frame_h
+
+    def _to_frame(self, pos) -> tuple[int, int] | None:
+        if self._disp_rect is None:
+            return None
+        r = self._disp_rect
+        x = pos.x() - r.x(); y = pos.y() - r.y()
+        if x < 0 or y < 0 or x > r.width() or y > r.height():
+            return None
+        fx = int(max(0, min(self._frame_w - 1, x / max(1, r.width()) * self._frame_w)))
+        fy = int(max(0, min(self._frame_h - 1, y / max(1, r.height()) * self._frame_h)))
+        return fx, fy
+
+    def mousePressEvent(self, event):
+        pt = self._to_frame(event.position())
+        if pt is not None and event.button() == Qt.MouseButton.LeftButton:
+            self._drag_start = pt
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._drag_start is not None:
+            pt = self._to_frame(event.position())
+            if pt is not None:
+                x1, y1 = self._drag_start; x2, y2 = pt
+                x1, x2 = sorted((x1, x2)); y1, y2 = sorted((y1, y2))
+                if x2 - x1 >= 8 and y2 - y1 >= 8:
+                    self.roi = (x1, y1, x2, y2)
+                    if self.on_roi:
+                        self.on_roi(self.roi)
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if self._drag_start is not None:
+            self._drag_start = None
+            if self.roi and self.on_roi:
+                self.on_roi(self.roi)
+        super().mouseReleaseEvent(event)
 
 
 class LightLab(QMainWindow):
@@ -68,6 +121,10 @@ class LightLab(QMainWindow):
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._on_tick)
         self.frame = None
+        self._syncing = False
+        self.slider_timer = QTimer(self)
+        self.slider_timer.setSingleShot(True)
+        self.slider_timer.timeout.connect(self._apply_from_sliders)
         self.stats: dict = {}
         self.face_luma = None
         self.face_size = 0
@@ -87,18 +144,27 @@ class LightLab(QMainWindow):
         sub = QLabel("Measure the light, tune exposure live, auto-reduce in harsh sunlight, and save timestamped scenarios. "
                      "Saved glare profiles are stored in the engine's light-profile store automatically.")
         sub.setObjectName("muted"); sub.setWordWrap(True); left.addWidget(sub)
-        self.preview = QLabel("Starting camera…")
+        self.preview = CameraView("Starting camera…")
         self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.preview.setMinimumSize(640, 440)
         self.preview.setStyleSheet(f"background: #050914; border: 1px solid {BORDER}; border-radius: 12px;")
+        self.preview.setCursor(Qt.CursorShape.CrossCursor)
+        self.preview.on_roi = self._on_roi_changed
         left.addWidget(self.preview, 1)
+        area_row = QHBoxLayout(); area_row.setSpacing(8)
+        self.lbl_roi = QLabel("Metering area: full frame — drag a box on the preview to meter just that spot.")
+        self.lbl_roi.setObjectName("muted")
+        btn_full = QPushButton("Use full frame")
+        btn_full.clicked.connect(self._clear_roi)
+        area_row.addWidget(self.lbl_roi, 1); area_row.addWidget(btn_full)
+        left.addLayout(area_row)
         meter = QHBoxLayout(); meter.setSpacing(10)
         self.lbl_class = QLabel("light: —"); self.lbl_class.setObjectName("pill")
-        self.lbl_face = QLabel("face luma: —"); self.lbl_face.setObjectName("pill")
-        self.lbl_mean = QLabel("mean: —"); self.lbl_mean.setObjectName("pill")
+        self.lbl_face = QLabel("area/face luma: —"); self.lbl_face.setObjectName("pill")
+        self.lbl_mean = QLabel("roi mean: —"); self.lbl_mean.setObjectName("pill")
         self.lbl_clip = QLabel("clipped: —"); self.lbl_clip.setObjectName("pill")
         self.lbl_p95 = QLabel("p95: —"); self.lbl_p95.setObjectName("pill")
-        for w in (self.lbl_class, self.lbl_face, self.lbl_mean, self.lbl_mean, self.lbl_clip, self.lbl_p95):
+        for w in (self.lbl_class, self.lbl_face, self.lbl_mean, self.lbl_clip, self.lbl_p95):
             meter.addWidget(w)
         meter.addStretch(1)
         left.addLayout(meter)
@@ -112,23 +178,38 @@ class LightLab(QMainWindow):
         right = QVBoxLayout(right_wrap); right.setContentsMargins(0, 0, 6, 0); right.setSpacing(8)
 
         # manual controls
-        ctl = QGroupBox("Manual camera controls"); g = QGridLayout(ctl); g.setSpacing(8)
+        ctl = QGroupBox("Manual camera controls (live sliders)"); g = QGridLayout(ctl); g.setSpacing(8)
         self.sp_exp = QSpinBox(); self.sp_exp.setRange(9, 625); self.sp_exp.setValue(157)
         self.sp_gain = QSpinBox(); self.sp_gain.setRange(1, 8); self.sp_gain.setValue(1)
         self.sp_bright = QSpinBox(); self.sp_bright.setRange(-64, 64); self.sp_bright.setValue(0)
         self.sp_contrast = QSpinBox(); self.sp_contrast.setRange(0, 95); self.sp_contrast.setValue(0)
         self.sp_blc = QSpinBox(); self.sp_blc.setRange(0, 3); self.sp_blc.setValue(0)
-        for i, (name, w) in enumerate((("Exposure (0.1 ms units)", self.sp_exp), ("Gain", self.sp_gain),
-                                       ("Brightness", self.sp_bright), ("Contrast", self.sp_contrast),
-                                       ("Backlight comp", self.sp_blc))):
-            g.addWidget(QLabel(name), i, 0); g.addWidget(w, i, 1)
+        self.sliders: dict[str, QSlider] = {}
+        rows = (("Exposure (0.1 ms)", self.sp_exp), ("Gain", self.sp_gain),
+                ("Brightness", self.sp_bright), ("Contrast", self.sp_contrast),
+                ("Backlight comp", self.sp_blc))
+        for i, (name, spin) in enumerate(rows):
+            slider = QSlider(Qt.Orientation.Horizontal)
+            slider.setRange(spin.minimum(), spin.maximum())
+            slider.setValue(spin.value())
+            slider.setMinimumWidth(170)
+            spin.setFixedWidth(72)
+            self.sliders[name] = slider
+            g.addWidget(QLabel(name), i, 0)
+            g.addWidget(spin, i, 1)
+            g.addWidget(slider, i, 2)
+            self._link_spin_slider(spin, slider)
+        g.setColumnStretch(2, 1)
         brow = QHBoxLayout()
         self.btn_auto = QPushButton("Auto (camera)"); self.btn_apply = QPushButton("Apply Manual")
         self.btn_apply.setObjectName("primary")
         brow.addWidget(self.btn_auto); brow.addWidget(self.btn_apply)
-        g.addLayout(brow, 5, 0, 1, 2)
+        g.addLayout(brow, 5, 0, 1, 3)
         self.btn_auto.clicked.connect(self._set_auto)
         self.btn_apply.clicked.connect(self._apply_manual)
+        hint = QLabel("Drag any slider to change exposure/brightness live — it switches the camera to manual automatically.")
+        hint.setObjectName("muted"); hint.setWordWrap(True)
+        g.addWidget(hint, 6, 0, 1, 3)
         right.addWidget(ctl)
 
         # auto tune
@@ -209,18 +290,95 @@ class LightLab(QMainWindow):
             pass
         return frame, st, det, fl
 
+    # ---------------- slider / region helpers ----------------
+    def _link_spin_slider(self, spin: QSpinBox, slider: QSlider) -> None:
+        def from_slider(v):
+            if self._syncing:
+                return
+            self._syncing = True
+            spin.setValue(int(v))
+            self._syncing = False
+            self.slider_timer.start(70)
+
+        def from_spin(v):
+            if self._syncing:
+                return
+            self._syncing = True
+            slider.setValue(int(v))
+            self._syncing = False
+            self.slider_timer.start(70)
+
+        slider.valueChanged.connect(from_slider)
+        spin.valueChanged.connect(from_spin)
+
+    def _sync_controls(self, exposure=None, gain=None, brightness=None, contrast=None) -> None:
+        self._syncing = True
+        try:
+            if exposure is not None:
+                self.sp_exp.setValue(max(9, min(625, int(exposure))))
+                self.sliders["Exposure (0.1 ms)"].setValue(self.sp_exp.value())
+            if gain is not None:
+                self.sp_gain.setValue(max(1, min(8, int(gain))))
+                self.sliders["Gain"].setValue(self.sp_gain.value())
+            if brightness is not None:
+                self.sp_bright.setValue(max(-64, min(64, int(brightness))))
+                self.sliders["Brightness"].setValue(self.sp_bright.value())
+            if contrast is not None:
+                self.sp_contrast.setValue(max(0, min(95, int(contrast))))
+                self.sliders["Contrast"].setValue(self.sp_contrast.value())
+        finally:
+            self._syncing = False
+
+    def _apply_from_sliders(self) -> None:
+        if self.cam is None:
+            return
+        self.sp_exp.setEnabled(False); self.sp_gain.setEnabled(False)
+        exp, g = self.sp_exp.value(), self.sp_gain.value()
+        br, ct, blc = self.sp_bright.value(), self.sp_contrast.value(), self.sp_blc.value()
+        self.cam.set_manual(exposure=exp, gain=g)
+        self.cam.v4l2_set(brightness=br, contrast=ct, saturation=64, backlight_compensation=blc)
+        self.status.setText(f"Manual (sliders): exposure={exp} gain={g} brightness={br} contrast={ct} blc={blc}")
+
+    def _on_roi_changed(self, roi) -> None:
+        if roi:
+            x1, y1, x2, y2 = roi
+            self.lbl_roi.setText(f"Metering area: selected {x2-x1}×{y2-y1} px at ({x1},{y1}) — light readouts & Auto-Tune now use only this box.")
+        self.status.setText("Metering area updated.")
+
+    def _clear_roi(self) -> None:
+        self.preview.roi = None
+        self.lbl_roi.setText("Metering area: full frame — drag a box on the preview to meter just that spot.")
+        self.status.setText("Metering area reset to full frame.")
+
     def _on_tick(self) -> None:
         frame, st, det, fl = self._sample()
         if frame is None:
             return
+        roi = self.preview.roi
+        if roi:
+            x1, y1, x2, y2 = roi
+            crop = frame[y1:y2, x1:x2]
+            if crop.size:
+                gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+                st = dict(st)
+                st["center"] = float(gray.mean())
+                st["p95"] = float(np.percentile(gray, 95))
+                st["clipped"] = float((gray >= 250).mean())
+                st["roi_mode"] = True
         self.frame, self.stats, self.face_luma = frame, st, fl
         self.face_size = int(det.w) if det is not None else 0
-        cls = classify_light(st)
+        cls_stats = dict(st)
+        if roi:
+            cls_stats["mean"] = st["center"]
+        cls = classify_light(cls_stats)
         color = {"dark": AMBER, "normal": GREEN, "glare": RED}[cls]
         self.lbl_class.setText(f"light: {cls.upper()}")
         self.lbl_class.setStyleSheet(f"background:{CARD2}; border:1px solid {color}; border-radius:8px; padding:5px 10px; color:{color}; font-weight:700;")
-        self.lbl_face.setText(f"face luma: {'—' if fl is None else f'{fl:.0f}'}")
-        self.lbl_mean.setText(f"mean: {st['mean']:.0f}")
+        if roi:
+            self.lbl_face.setText(f"area luma: {st['center']:.0f}")
+        else:
+            self.lbl_face.setText(f"face luma: {'—' if fl is None else f'{fl:.0f}'}")
+        self.lbl_mean.setText(f"{'area' if roi else 'mean'}: {st['center'] if roi else st['mean']:.0f}")
         self.lbl_clip.setText(f"clipped: {st['clipped']*100:.1f}%")
         self.lbl_p95.setText(f"p95: {st['p95']:.0f}")
         # preview annotation
@@ -230,21 +388,26 @@ class LightLab(QMainWindow):
             col = (0, 220, 120) if cls != "glare" else (60, 60, 240)
             cv2.rectangle(vis, (x1, y1), (x2, y2), col, 2)
             cv2.putText(vis, f"luma {fl:.0f}", (x1, max(18, y1 - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, col, 2)
+        if roi:
+            x1, y1, x2, y2 = roi
+            cv2.rectangle(vis, (x1, y1), (x2, y2), (34, 211, 238), 2)
+            cv2.putText(vis, "metering area", (x1 + 4, min(vis.shape[0] - 6, y2 - 8)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (34, 211, 238), 1)
         rgb = cv2.cvtColor(vis, cv2.COLOR_BGR2RGB)
         h, w = rgb.shape[:2]
         img = QImage(rgb.data, w, h, 3 * w, QImage.Format.Format_RGB888).copy()
         pm = QPixmap.fromImage(img).scaled(self.preview.size(), Qt.AspectRatioMode.KeepAspectRatio,
                                            Qt.TransformationMode.SmoothTransformation)
         self.preview.setPixmap(pm)
+        xoff = max(0, (self.preview.width() - pm.width()) // 2)
+        yoff = max(0, (self.preview.height() - pm.height()) // 2)
+        self.preview.set_display_rect(QRect(xoff, yoff, pm.width(), pm.height()), w, h)
 
     def _apply_manual(self, exposure: int | None = None, gain: int | None = None,
                       brightness: int | None = None, contrast: int | None = None) -> None:
         if self.cam is None:
             return
-        if exposure is not None: self.sp_exp.setValue(int(exposure))
-        if gain is not None: self.sp_gain.setValue(int(gain))
-        if brightness is not None: self.sp_bright.setValue(int(brightness))
-        if contrast is not None: self.sp_contrast.setValue(int(contrast))
+        self._sync_controls(exposure=exposure, gain=gain, brightness=brightness, contrast=contrast)
         self.sp_exp.setEnabled(False); self.sp_gain.setEnabled(False)
         exp, g = self.sp_exp.value(), self.sp_gain.value()
         br, ct = self.sp_bright.value(), self.sp_contrast.value()
@@ -282,9 +445,11 @@ class LightLab(QMainWindow):
                 self.cam.grab(2)
                 # take few fresh frames, aggregate stats + face detection
                 fls, stats_list, dets = [], [], []
+                last_frame = None
                 for _ in range(3):
                     fr, st, det, fl = self._sample()
                     if fr is not None:
+                        last_frame = fr
                         stats_list.append(st)
                         dets.append(det)
                         if fl is not None:
@@ -292,18 +457,32 @@ class LightLab(QMainWindow):
                 if not stats_list:
                     break
                 st = dict(stats_list[-1])
+                use_roi = self.preview.roi is not None and last_frame is not None
+                if use_roi:
+                    x1, y1, x2, y2 = self.preview.roi
+                    crop = last_frame[y1:y2, x1:x2]
+                    if crop.size:
+                        gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+                        st["center"] = float(gray.mean())
+                        st["p95"] = float(np.percentile(gray, 95))
+                        st["clipped"] = float((gray >= 250).mean())
                 if fls:
                     face_luma = float(np.median(fls))
-                    st["center"] = face_luma
+                    if not use_roi:
+                        st["center"] = face_luma
                 else:
                     face_luma = None
-                cls = classify_light(st)
+                cls_stats = dict(st)
+                if use_roi:
+                    cls_stats["mean"] = st["center"]
+                cls = classify_light(cls_stats)
                 rec = self._make_record(f"auto-step-{step}", st, float(face_luma) if face_luma is not None else None,
                                         exp, gain, br, ct, cls)
                 self._append_record(rec, send=True)
                 history.append(rec)
                 # decide
-                if st["clipped"] > 0.03 or (face_luma is not None and face_luma > hi) or st["mean"] > 200:
+                meter = st["center"] if (use_roi or face_luma is None) else face_luma
+                if st["clipped"] > 0.03 or meter > hi or (not use_roi and st["mean"] > 200):
                     if exp > 9:
                         exp = max(9, int(exp * 0.42))
                     elif br > -64:
@@ -314,7 +493,7 @@ class LightLab(QMainWindow):
                         ct = 0
                     else:
                         break
-                elif (face_luma is not None and face_luma < lo) or (face_luma is None and st["center"] < lo):
+                elif meter < lo:
                     if exp < 625:
                         exp = min(625, max(exp + 8, int(exp * 1.7)))
                     elif gain < 8:
@@ -346,12 +525,17 @@ class LightLab(QMainWindow):
                      exp: int | None = None, gain: int | None = None, br: int | None = None,
                      ct: int | None = None, cls: str | None = None) -> dict:
         st = st or self.stats or {}
+        cls_stats = dict(st)
+        roi = self.preview.roi
+        if roi:
+            cls_stats["mean"] = st.get("center", st.get("mean", 0))
         return {
             "timestamp": datetime.now().astimezone().isoformat(timespec="seconds"),
             "epoch": time.time(),
             "user": self.user,
             "label": (self.ed_label.text().strip() or label),
-            "light_class": cls or classify_light(st),
+            "light_class": cls or classify_light(cls_stats),
+            "metering_area": list(roi) if roi else "full_frame",
             "mean": round(float(st.get("mean", 0)), 1),
             "center": round(float(st.get("center", 0)), 1),
             "p95": round(float(st.get("p95", 0)), 1),
