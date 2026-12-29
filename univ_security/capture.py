@@ -62,7 +62,7 @@ def capture_frames(cam: Camera, illum, deadline: float, user: str | None = None,
         st = FaceEngine.luma_stats(probe)
         res.probe_stats = st
 
-        if st["center"] < 38.0 or st["p95"] < 70.0:
+        if st["mean"] < 65.0 or st["p95"] < 72.0:
             res.mode = "dark"
             saved = next((p for p in profiles if p.get("light_class") == "dark"), None)
             edits = saved.get("local_edits") if saved else None
@@ -84,19 +84,25 @@ def capture_frames(cam: Camera, illum, deadline: float, user: str | None = None,
                 if edits:
                     frames = [apply_local_edits(f, edits) for f in frames]
                 res.frames = frames
-        elif st["center"] < 72.0 and (st["clipped"] > 0.02 or st["p95"] >= 252.0 or (st["mean"] - st["center"]) > 45.0):
+        elif st["center"] < 90.0 and (st["clipped"] > 0.015 or st["p95"] >= 248.0 or (st["mean"] - st["center"]) > 40.0):
             # Backlit subject: bright window/behind-light makes the face dark.
             # Meter on the centre (the person) instead of the bright background and
             # raise exposure until the face region is usable; the background is
             # allowed to clip.  This is real photons from the face, not invented light.
             res.mode = "backlit"
+            saved = next((p for p in profiles if p.get("light_class") == "backlit"), None)
+            edits = saved.get("local_edits") if saved else None
             frames: list[np.ndarray] = []
-            exp, gain = 80, 2
+            exp = int(saved.get("exposure") or 80) if saved else 80
+            gain = int(saved.get("gain") or 2) if saved else 2
+            br = int(saved.get("brightness") or 0) if saved else 0
+            ct = int(saved.get("contrast") or 0) if saved else 0
+            exp = max(9, min(625, exp)); gain = max(1, min(8, gain))
             for _ in range(5):
                 if time.monotonic() >= deadline - 0.15:
                     break
                 cam.set_manual(exposure=exp, gain=gain)
-                cam.v4l2_set(brightness=0, contrast=0, saturation=64, backlight_compensation=0)
+                cam.v4l2_set(brightness=br, contrast=ct, saturation=64, backlight_compensation=0)
                 cam.grab(2, deadline)
                 got = cam.grab(2, deadline)
                 if not got:
@@ -126,6 +132,8 @@ def capture_frames(cam: Camera, illum, deadline: float, user: str | None = None,
                         gain -= 1
                     else:
                         break
+            if edits:
+                frames = [apply_local_edits(f, edits) for f in frames]
             res.frames = frames
         elif st["clipped"] > 0.02 or st["mean"] > 215.0 or st["p95"] >= 252.0:
             res.mode = "glare"

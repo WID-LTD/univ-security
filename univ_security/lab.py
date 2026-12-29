@@ -13,7 +13,7 @@ import cv2
 import numpy as np
 from PyQt6.QtCore import QRect, QTimer, Qt
 from PyQt6.QtGui import QImage, QPixmap
-from PyQt6.QtWidgets import (QApplication, QComboBox, QDoubleSpinBox, QGridLayout, QGroupBox,
+from PyQt6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QGridLayout, QGroupBox,
                              QHBoxLayout, QLabel, QLineEdit, QListWidget, QMainWindow, QPushButton,
                              QScrollArea, QSlider, QSpinBox, QTableWidget, QTableWidgetItem,
                              QVBoxLayout, QWidget)
@@ -21,7 +21,7 @@ from PyQt6.QtWidgets import (QApplication, QComboBox, QDoubleSpinBox, QGridLayou
 from . import APP_NAME, __version__
 from .cli import request
 from .config import MODELS_DIR
-from .light_edit import apply_local_edits, sanitize_edits
+from .light_edit import apply_local_edits, gamma_lift, relight_face, sanitize_edits
 from .platforms import Camera, find_camera
 from .vision import FaceEngine, select_primary_face
 
@@ -33,11 +33,29 @@ LOCAL_LOG = LOCAL_LOG_DIR / "light_lab.jsonl"
 
 
 def classify_light(st: dict) -> str:
-    if st["center"] < 38.0 or st["p95"] < 70.0:
+    if st.get("mean", 255.0) < 65.0 or st.get("p95", 255.0) < 72.0:
         return "dark"
-    if st["clipped"] > 0.02 or st["mean"] > 215.0 or st["p95"] >= 252.0:
+    if (st.get("center", 255.0) < 90.0 and
+            (st.get("clipped", 0.0) > 0.015 or st.get("p95", 0.0) >= 248.0 or
+             (st.get("mean", 0.0) - st.get("center", 0.0)) > 40.0)):
+        return "backlit"
+    if st.get("clipped", 0.0) > 0.02 or st.get("mean", 0.0) > 215.0 or st.get("p95", 0.0) >= 252.0:
         return "glare"
     return "normal"
+
+
+def is_backlit_raw(raw_st: dict, raw_face: float | None = None, roi_luma: float | None = None) -> bool:
+    """True when the subject/face is dark because the background is much brighter."""
+    if classify_light(raw_st) == "backlit":
+        return True
+    backdrop = (raw_st.get("clipped", 0.0) > 0.015 or raw_st.get("p95", 0.0) >= 248.0 or
+                (raw_st.get("mean", 0.0) - min(raw_face if raw_face is not None else 255.0,
+                                               roi_luma if roi_luma is not None else 255.0)) > 38.0)
+    if raw_face is not None and raw_face < 95.0 and backdrop:
+        return True
+    if roi_luma is not None and roi_luma < 95.0 and backdrop:
+        return True
+    return False
 
 
 class CameraView(QLabel):
@@ -260,6 +278,16 @@ class LightLab(QMainWindow):
         g.addWidget(hint, 6, 0, 1, 3)
         right.addWidget(ctl)
 
+        # ---- automatic virtual fill / backlit rescue -------------------
+        fillg = QGroupBox("Virtual fill light — backlit / reflection rescue"); fv = QVBoxLayout(fillg); fv.setSpacing(6)
+        self.chk_auto_fill = QCheckBox("Auto-relight my face + reduce bright background (live)")
+        self.chk_auto_fill.setChecked(True)
+        self.chk_auto_fill.stateChanged.connect(self._on_auto_fill_toggled)
+        fv.addWidget(self.chk_auto_fill)
+        finfo = QLabel("Finds your face even in dark/backlit frames, rolls off bright window or reflection light around it, and lifts the face region like a virtual flashlight pointed at you. Applied live to preview, recognition, snapshots — and automatically by the lock-screen engine.")
+        finfo.setObjectName("muted"); finfo.setWordWrap(True); fv.addWidget(finfo)
+        right.addWidget(fillg)
+
         # ---- local light editor (many dodge/burn points) ---------------
         local = QGroupBox("Local light editor — point brighten / reduce"); lv = QVBoxLayout(local); lv.setSpacing(7)
         linfo = QLabel("Click the preview to drop light points. Positive strength brightens that area; negative reduces glare/reflection there. Drag a point to move it (up to 12 points). Applied live to preview and saved with the snapshot.")
@@ -346,27 +374,68 @@ class LightLab(QMainWindow):
             self.preview.setText(f"Camera unavailable: {exc}\nClose other apps using the webcam and reopen Light Lab.")
             self.status.setText(str(exc))
 
-    def _sample(self) -> tuple[np.ndarray | None, dict, object, float | None]:
+    def _on_auto_fill_toggled(self, *_):
+        on = bool(self.chk_auto_fill.isChecked())
+        self.last_test = None
+        self.status.setText("Auto virtual fill ON — bright background is tamed and the face is lifted live." if on
+                            else "Auto virtual fill OFF — showing camera + manual local edits only.")
+
+    def _sample(self) -> tuple[np.ndarray | None, dict, object, float | None, dict]:
         if self.cam is None:
-            return None, {}, None, None
-        frame = self.cam.read()
-        if frame is None:
-            return None, {}, None, None
+            return None, {}, None, None, {}
+        raw = self.cam.read()
+        if raw is None:
+            return None, {}, None, None, {}
+        raw_st = FaceEngine.luma_stats(raw)
+        det_raw = None
+        lifted = False
+        face_luma_raw = None
+        try:
+            if self.engine is not None:
+                dets = self.engine.detect(raw)
+                if not dets:
+                    dets = self.engine.detect(gamma_lift(raw))
+                    lifted = bool(dets)
+                det_raw = select_primary_face(dets, raw.shape[1], raw.shape[0]) if dets else None
+                if det_raw is not None:
+                    q0 = self.engine.face_quality(raw, det_raw)
+                    face_luma_raw = float(q0.get("luma", 0.0))
+        except Exception:
+            det_raw = None
+        frame = raw
+        fill_info: dict = {}
+        auto_on = hasattr(self, "chk_auto_fill") and self.chk_auto_fill.isChecked()
+        if auto_on:
+            try:
+                if det_raw is not None:
+                    frame, fill_info = relight_face(
+                        raw, (det_raw.x, det_raw.y, det_raw.w, det_raw.h),
+                        target_luma=105.0, max_gain=3.4)
+                elif is_backlit_raw(raw_st, None):
+                    frame, fill_info = relight_face(raw, None, target_luma=105.0, max_gain=3.4)
+            except Exception:
+                frame = raw
+                fill_info = {}
         edits = self.preview.points if hasattr(self, "preview") and self.preview.points else None
         if edits:
             frame = apply_local_edits(frame, edits)
         st = FaceEngine.luma_stats(frame)
-        det = None
+        det = det_raw
         fl = None
         try:
-            dets = self.engine.detect(frame) if self.engine is not None else []
-            det = select_primary_face(dets, frame.shape[1], frame.shape[0]) if dets else None
-            if det is not None:
-                q = self.engine.face_quality(frame, det)
-                fl = float(q.get("luma", 0.0))
+            if self.engine is not None:
+                dets2 = self.engine.detect(frame)
+                det2 = select_primary_face(dets2, frame.shape[1], frame.shape[0]) if dets2 else None
+                if det2 is not None:
+                    det = det2
+                if det is not None:
+                    q = self.engine.face_quality(frame, det)
+                    fl = float(q.get("luma", 0.0))
         except Exception:
             pass
-        return frame, st, det, fl
+        info = {"raw_frame": raw, "raw_stats": raw_st, "raw_face_luma": face_luma_raw,
+                "det_raw": det_raw, "face_lifted": lifted, "fill": fill_info}
+        return frame, st, det, fl, info
 
     # ---------------- slider / region helpers ----------------
     def _link_spin_slider(self, spin: QSpinBox, slider: QSlider) -> None:
@@ -497,10 +566,17 @@ class LightLab(QMainWindow):
         self._on_points_changed()
 
     def _on_tick(self) -> None:
-        frame, st, det, fl = self._sample()
+        frame, st, det, fl, rinfo = self._sample()
         if frame is None:
             return
+        raw_st = rinfo.get("raw_stats", {}) or st
+        raw_fl = rinfo.get("raw_face_luma")
+        fill = rinfo.get("fill") or {}
+        self.last_fill = fill
+        self.last_raw_stats = raw_st
+        self.last_raw_face = raw_fl
         roi = self.preview.roi
+        roi_raw_luma = None
         if roi:
             x1, y1, x2, y2 = roi
             crop = frame[y1:y2, x1:x2]
@@ -511,19 +587,31 @@ class LightLab(QMainWindow):
                 st["p95"] = float(np.percentile(gray, 95))
                 st["clipped"] = float((gray >= 250).mean())
                 st["roi_mode"] = True
+            rframe = rinfo.get("raw_frame")
+            if rframe is not None:
+                rcrop = rframe[y1:y2, x1:x2]
+                if rcrop.size:
+                    roi_raw_luma = float(cv2.cvtColor(rcrop, cv2.COLOR_BGR2GRAY).mean())
         self.frame, self.stats, self.face_luma = frame, st, fl
         self.face_size = int(det.w) if det is not None else 0
-        cls_stats = dict(st)
-        if roi:
-            cls_stats["mean"] = st["center"]
-        cls = classify_light(cls_stats)
-        color = {"dark": AMBER, "normal": GREEN, "glare": RED}[cls]
+        cls = classify_light(dict(raw_st))
+        if is_backlit_raw(raw_st, raw_fl, roi_raw_luma):
+            cls = "backlit"
+        if fl is not None and raw_fl is not None and raw_fl < 85 and fill.get("background_tamed"):
+            cls = "backlit" if cls in ("normal", "glare") else cls
+        color = {"dark": AMBER, "normal": GREEN, "glare": RED, "backlit": AMBER}[cls]
         self.lbl_class.setText(f"light: {cls.upper()}")
         self.lbl_class.setStyleSheet(f"background:{CARD2}; border:1px solid {color}; border-radius:8px; padding:5px 10px; color:{color}; font-weight:700;")
         if roi:
-            self.lbl_face.setText(f"area luma: {st['center']:.0f}")
+            rtxt = "" if roi_raw_luma is None else f" (raw {roi_raw_luma:.0f})"
+            self.lbl_face.setText(f"area luma: {st['center']:.0f}{rtxt}")
         else:
-            self.lbl_face.setText(f"face luma: {'—' if fl is None else f'{fl:.0f}'}")
+            ftxt = "—" if fl is None else f"{fl:.0f}"
+            if fl is not None and fill.get("applied") and fill.get("face_luma_before") is not None:
+                ftxt += f" (raw {fill.get('face_luma_before'):.0f}, fill ×{fill.get('gain', 1):.1f})"
+            elif raw_fl is not None and fl is not None and abs(raw_fl - fl) > 3:
+                ftxt += f" (raw {raw_fl:.0f})"
+            self.lbl_face.setText(f"face luma: {ftxt}")
         self.lbl_mean.setText(f"{'area' if roi else 'mean'}: {st['center'] if roi else st['mean']:.0f}")
         self.lbl_clip.setText(f"clipped: {st['clipped']*100:.1f}%")
         self.lbl_p95.setText(f"p95: {st['p95']:.0f}")
@@ -531,9 +619,9 @@ class LightLab(QMainWindow):
         vis = frame.copy()
         if det is not None:
             x1, y1 = int(det.x), int(det.y); x2, y2 = int(det.x + det.w), int(det.y + det.h)
-            col = (0, 220, 120) if cls != "glare" else (60, 60, 240)
+            col = (0, 220, 120) if cls == "normal" else ((60, 190, 250) if cls == "backlit" else ((60, 60, 240) if cls == "glare" else (60, 180, 240)))
             cv2.rectangle(vis, (x1, y1), (x2, y2), col, 2)
-            cv2.putText(vis, f"luma {fl:.0f}", (x1, max(18, y1 - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, col, 2)
+            cv2.putText(vis, f"luma {fl:.0f}" if fl is not None else "face", (x1, max(18, y1 - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, col, 2)
         if roi:
             x1, y1, x2, y2 = roi
             cv2.rectangle(vis, (x1, y1), (x2, y2), (34, 211, 238), 2)
@@ -551,6 +639,14 @@ class LightLab(QMainWindow):
             cv2.circle(vis, (cx, cy), 3, col, -1)
             cv2.putText(vis, f"#{idx+1} {'+' if s >= 0 else ''}{s}", (cx + rr + 4, max(16, cy - 4)),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.5, col, 2)
+        if fill.get("applied"):
+            parts = [f"auto fill x{fill.get('gain', 1):.2f}"]
+            if fill.get("background_tamed", 0):
+                parts.append(f"bg light -{int(round(fill['background_tamed'] * 100))}%")
+            if fill.get("fallback"):
+                parts.append("centre fallback")
+            cv2.putText(vis, " · ".join(parts), (12, max(20, vh - 12)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.55, (80, 230, 130), 2)
         rgb = cv2.cvtColor(vis, cv2.COLOR_BGR2RGB)
         h, w = rgb.shape[:2]
         img = QImage(rgb.data, w, h, 3 * w, QImage.Format.Format_RGB888).copy()
@@ -581,6 +677,12 @@ class LightLab(QMainWindow):
         self.status.setText("Camera auto-exposure enabled.")
 
     # ---------------- auto tuning ----------------
+    def _send_profile(self, rec: dict) -> None:
+        try:
+            request({"cmd": "save_light_profile", "profile": rec}, timeout=3)
+        except Exception:
+            pass
+
     def auto_tune(self, start_sun: bool = False) -> None:
         if self.cam is None or self.engine is None:
             return
@@ -588,10 +690,18 @@ class LightLab(QMainWindow):
             b.setEnabled(False)
         self.status.setText("Auto-tuning…")
         QApplication.processEvents()
+        self.last_test = None
+        best = None
         try:
             lo, hi = self.sp_lo.value(), self.sp_hi.value()
-            if start_sun:
+            # Quick look at the scene so backlit scenes are not exposed down like glare.
+            fr0, st0, det0, fl0, info0 = self._sample()
+            raw_st0 = info0.get("raw_stats") or st0
+            backlit0 = is_backlit_raw(raw_st0, info0.get("raw_face_luma"))
+            if start_sun and not backlit0:
                 exp, gain, br, ct = 9, 1, -32, 0
+            elif start_sun or backlit0:
+                exp, gain, br, ct = 90, 2, 0, 0
             else:
                 exp = self.sp_exp.value() if self.sp_exp.isEnabled() else 157
                 gain, br, ct = 1, 0, 0
@@ -601,48 +711,59 @@ class LightLab(QMainWindow):
                 for _ in range(3):
                     QApplication.processEvents(); time.sleep(0.06)
                 self.cam.grab(2)
-                # take few fresh frames, aggregate stats + face detection
-                fls, stats_list, dets = [], [], []
+                raw_stats_list, raw_face_list, edit_face_list, infos = [], [], [], []
                 last_frame = None
                 for _ in range(3):
-                    fr, st, det, fl = self._sample()
+                    fr, st_i, det_i, fl_i, info_i = self._sample()
                     if fr is not None:
                         last_frame = fr
-                        stats_list.append(st)
-                        dets.append(det)
-                        if fl is not None:
-                            fls.append(fl)
-                if not stats_list:
+                        infos.append(info_i)
+                        raw_stats_list.append(info_i.get("raw_stats") or st_i)
+                        if info_i.get("raw_face_luma") is not None:
+                            raw_face_list.append(float(info_i["raw_face_luma"]))
+                        if fl_i is not None:
+                            edit_face_list.append(float(fl_i))
+                if not raw_stats_list:
                     break
-                st = dict(stats_list[-1])
+                raw_st = dict(raw_stats_list[-1])
+                raw_face = float(np.median(raw_face_list)) if raw_face_list else None
+                edit_face = float(np.median(edit_face_list)) if edit_face_list else None
                 use_roi = self.preview.roi is not None and last_frame is not None
+                roi_luma = None
+                st_step = dict(raw_st)
                 if use_roi:
                     x1, y1, x2, y2 = self.preview.roi
-                    crop = last_frame[y1:y2, x1:x2]
-                    if crop.size:
+                    rframe = infos[-1].get("raw_frame") if infos else None
+                    crop = rframe[y1:y2, x1:x2] if rframe is not None else None
+                    if crop is not None and crop.size:
                         gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
-                        st["center"] = float(gray.mean())
-                        st["p95"] = float(np.percentile(gray, 95))
-                        st["clipped"] = float((gray >= 250).mean())
-                if fls:
-                    face_luma = float(np.median(fls))
-                    if not use_roi:
-                        st["center"] = face_luma
-                else:
-                    face_luma = None
-                cls_stats = dict(st)
-                if use_roi:
-                    cls_stats["mean"] = st["center"]
-                cls = classify_light(cls_stats)
-                rec = self._make_record(f"auto-step-{step}", st, float(face_luma) if face_luma is not None else None,
+                        roi_luma = float(gray.mean())
+                        st_step["center"] = roi_luma
+                        st_step["p95"] = float(np.percentile(gray, 95))
+                        st_step["clipped"] = float((gray >= 250).mean())
+                backlit = is_backlit_raw(raw_st, raw_face, roi_luma)
+                cls = "backlit" if backlit else classify_light(st_step)
+                self.last_fill = (infos[-1].get("fill") if infos else {}) or {}
+                self.last_raw_stats = raw_st
+                self.last_raw_face = raw_face
+                rec = self._make_record(f"auto-step-{step}", st_step, edit_face,
                                         exp, gain, br, ct, cls)
-                self._append_record(rec, send=True)
+                rec["raw_face_luma"] = None if raw_face is None else round(raw_face, 1)
+                self._append_record(rec, send=False)
                 history.append(rec)
-                # decide
-                meter = st["center"] if (use_roi or face_luma is None) else face_luma
-                if st["clipped"] > 0.03 or meter > hi or (not use_roi and st["mean"] > 200):
+                # Meter the RAW capture (before virtual fill) so we capture real photons.
+                if use_roi and roi_luma is not None:
+                    meter = roi_luma
+                elif raw_face is not None:
+                    meter = raw_face
+                else:
+                    meter = float(raw_st.get("center", 0.0))
+                too_bright = (not backlit and
+                              (st_step.get("clipped", 0.0) > 0.03 or
+                               (not use_roi and raw_st.get("mean", 0.0) > 200.0)))
+                if meter > hi or too_bright:
                     if exp > 9:
-                        exp = max(9, int(exp * 0.42))
+                        exp = max(9, int(exp * 0.55))
                     elif br > -64:
                         br = max(-64, br - 24)
                     elif gain > 1:
@@ -663,16 +784,18 @@ class LightLab(QMainWindow):
                 else:
                     best = rec
                     self._apply_manual(exposure=exp, gain=gain, brightness=br, contrast=ct)
-                    self.status.setText(f"Auto-tune converged at step {step}: exposure={exp} gain={gain} brightness={br} contrast={ct} — saved as scenario.")
+                    self._send_profile(rec)
+                    tag = "backlit rescue" if backlit else cls
+                    self.status.setText(f"Auto-tune converged at step {step} ({tag}): exposure={exp} gain={gain} "
+                                        f"brightness={br} contrast={ct} — best profile sent to engine.")
                     break
-            else:
-                best = history[-1] if history else None
-            if history and "best" not in locals():
-                # no converged step; keep last measured settings applied
+            if best is None and history:
                 last = history[-1]
+                best = last
                 self._apply_manual(exposure=last["exposure"], gain=last["gain"],
                                    brightness=last["brightness"], contrast=last["contrast"])
-                self.status.setText("Auto-tune finished at sensor limits — last settings saved as scenario.")
+                self._send_profile(last)
+                self.status.setText("Auto-tune finished at sensor limits — last settings applied and sent as profile.")
         finally:
             for b in (self.btn_tune, self.btn_sun, self.btn_apply, self.btn_auto):
                 b.setEnabled(True)
@@ -703,10 +826,15 @@ class LightLab(QMainWindow):
             good = bool(res.get("verified"))
             col = GREEN if good else RED
             verdict = "MATCH ✓" if good else "NO MATCH ✗"
+            fill = res.get("fill") or {}
+            ftxt = ""
+            if fill.get("applied"):
+                ftxt = f" (auto fill ×{fill.get('gain', 1)}, bg −{int(round(fill.get('background_tamed', 0) * 100))}%)"
             self.lbl_rec.setText(
                 f"recognition: {verdict}  ·  score {res.get('score')} (need ≥{res.get('threshold')})  ·  "
                 f"liveness {res.get('liveness_real')} (need ≥{res.get('liveness_threshold')})  ·  "
-                f"geometry {res.get('geometry_dist')} (max {res.get('geometry_max')})  ·  face luma {res.get('face_luma')}"
+                f"geometry {res.get('geometry_dist')} (max {res.get('geometry_max')})  ·  "
+                f"face luma {res.get('face_luma')} (before fill {res.get('raw_face_luma')}){ftxt}"
                 + ("" if good else f"  — {res.get('message')}")
             )
             self.lbl_rec.setStyleSheet(f"background:{CARD2}; border:1px solid {col}; border-radius:8px; padding:7px 10px; color:{col}; font-weight:700;")
@@ -741,6 +869,9 @@ class LightLab(QMainWindow):
             "brightness": int(self.sp_bright.value() if br is None else br),
             "contrast": int(self.sp_contrast.value() if ct is None else ct),
             "local_edits": sanitize_edits(self.preview.points),
+            "auto_fill": dict(getattr(self, "last_fill", {}) or {}),
+            "raw_face_luma": (None if getattr(self, "last_raw_face", None) is None
+                              else round(float(self.last_raw_face), 1)),
         }
         if self.last_test is not None and (time.time() - self.last_test_ts) < 8.0:
             t = self.last_test
@@ -790,6 +921,18 @@ class LightLab(QMainWindow):
         if self.last_test is None or (time.time() - self.last_test_ts) > 8.0:
             self.test_recognition()
         rec = self._make_record(label)
+        snap_path = None
+        if self.frame is not None:
+            try:
+                snap_dir = LOCAL_LOG_DIR / "snapshots"
+                snap_dir.mkdir(parents=True, exist_ok=True)
+                safe_label = "".join(c if c.isalnum() or c in "-_" else "_" for c in rec["label"])[:32]
+                snap_path = snap_dir / f"{time.strftime('%Y%m%d-%H%M%S')}_{safe_label}.jpg"
+                if not cv2.imwrite(str(snap_path), self.frame, [int(cv2.IMWRITE_JPEG_QUALITY), 92]):
+                    snap_path = None
+            except Exception:
+                snap_path = None
+        rec["snapshot_path"] = str(snap_path) if snap_path else None
         self._append_record(rec, send=True)
         rc = rec.get("recognition")
         if rc and rc.get("face_found"):
@@ -798,8 +941,9 @@ class LightLab(QMainWindow):
             rtxt = "recognition: NO FACE DETECTED"
         else:
             rtxt = "recognition: untested"
+        img_txt = f" Snapshot image: {snap_path}" if snap_path else ""
         self.status.setText(f"Saved '{rec['label']}' at {rec['timestamp']} — light={rec['light_class']}, "
-                            f"exposure={rec['exposure']}, gain={rec['gain']}, {rtxt}. Sent to engine light-profile store.")
+                            f"exposure={rec['exposure']}, gain={rec['gain']}, {rtxt}.{img_txt} Sent to engine light-profile store.")
 
     def _export(self) -> None:
         path = LOCAL_LOG_DIR / f"light_lab_export_{int(time.time())}.jsonl"

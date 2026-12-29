@@ -324,16 +324,29 @@ class AuthServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
             if not gallery or not gallery.get("anchors"):
                 return {"ok": True, "face_found": False, "status": "not_enrolled",
                         "message": "Facial Scan is not enrolled for this account."}
-            dets = st.engine.detect(frame)
-            det = select_primary_face(dets, frame.shape[1], frame.shape[0]) if dets else None
+            from .light_edit import gamma_lift, relight_face
+            work = frame
+            dets = st.engine.detect(work)
+            if not dets:
+                lifted = gamma_lift(work)
+                dets = st.engine.detect(lifted)
+                if dets:
+                    work = lifted
+            det = select_primary_face(dets, work.shape[1], work.shape[0]) if dets else None
             if det is None:
                 return {"ok": True, "face_found": False, "status": "no_face",
                         "message": "No usable face detected at the current settings (too dark, too bright, off-centre or too far/close).",
                         "raw_faces": len(dets)}
-            q = st.engine.face_quality(frame, det)
-            aligned = st.engine.align(frame, det.landmarks)
+            q0 = st.engine.face_quality(work, det)
+            raw_luma = float(q0.get("luma", 0.0))
+            fill = {}
+            if raw_luma < 125.0:
+                work, fill = relight_face(work, (det.x, det.y, det.w, det.h),
+                                          target_luma=108.0, max_gain=3.2)
+            q = st.engine.face_quality(work, det)
+            aligned = st.engine.align(work, det.landmarks)
             emb = st.engine.embed(aligned)
-            probs = st.engine.liveness_probs(frame, (det.x, det.y, det.w, det.h))
+            probs = st.engine.liveness_probs(work, (det.x, det.y, det.w, det.h))
             real = float(probs[1])
             geom = landmark_geometry(det.landmarks)
             geom_dist = st.gallery.geometry_distance(gallery, geom)
@@ -349,6 +362,8 @@ class AuthServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
                 "geometry_dist": None if geom_dist is None else round(float(geom_dist), 4),
                 "geometry_max": st.policy.geometry_max_dist,
                 "face_luma": round(float(q.get("luma", 0)), 1),
+                "raw_face_luma": round(raw_luma, 1),
+                "fill": fill,
                 "face_size": int(q.get("size", 0)),
                 "liveness_real": round(real, 4),
                 "liveness_threshold": st.policy.liveness_threshold,

@@ -10,7 +10,7 @@ import numpy as np
 from .capture import capture_frames, enroll_capture
 from .config import Policy
 from .gallery import Gallery, GalleryError
-from .light_edit import apply_local_edits
+from .light_edit import gamma_lift, relight_face
 from .platforms import Camera, get_illumination
 from .vision import FaceEngine, cosine, geometry_distance, landmark_geometry, select_primary_face
 
@@ -228,11 +228,10 @@ class AuthEngine:
                             dets = self.engine.detect(work_frame)
                         except Exception:
                             continue
-                        # Dark / backlit frames: gamma-lift once to find the face position.
-                        if not dets and mode in ("backlit", "dark"):
+                        # Dark / backlit frames: gamma-lift shadows once to locate the face.
+                        if not dets:
                             try:
-                                bright = np.clip(255.0 * np.power(work_frame.astype(np.float32) / 255.0, 0.55),
-                                                 0, 255).astype(np.uint8)
+                                bright = gamma_lift(work_frame)
                                 dets = self.engine.detect(bright)
                                 if dets:
                                     work_frame = bright
@@ -253,22 +252,18 @@ class AuthEngine:
                             saw_noisy_dark = True
                             continue
                         saw_face = True
-                        # Virtual fill light: detect the face position, then brighten a
-                        # feathered region around it so backlit/shaded faces become usable.
+                        # Virtual fill light: locate the face, reduce bright background /
+                        # reflection light around it, and lift the face with a feathered
+                        # mask (the software version of pointing surrounding light at it).
                         relit = False
-                        if q["luma"] < 85.0:
+                        fill_info = {}
+                        if q["luma"] < 125.0:
                             try:
-                                lift = min(2.4, 105.0 / max(q["luma"], 18.0))
-                                fh, fw = work_frame.shape[:2]
-                                strength = float(np.clip(55.0 * np.log2(lift), 0.0, 100.0))
-                                work_frame = apply_local_edits(work_frame, [{
-                                    "x": (det.x + det.w / 2.0) / fw,
-                                    "y": (det.y + det.h / 2.0) / fh,
-                                    "radius": max(0.16, min(0.42, det.w / float(min(fw, fh)) * 0.75)),
-                                    "strength": strength,
-                                }])
+                                work_frame, fill_info = relight_face(
+                                    work_frame, (det.x, det.y, det.w, det.h),
+                                    target_luma=108.0, max_gain=3.2)
+                                relit = bool(fill_info.get("applied"))
                                 q = self.engine.face_quality(work_frame, det)
-                                relit = True
                             except Exception:
                                 pass
                         try:
@@ -296,6 +291,7 @@ class AuthEngine:
                                 "best_condition": m.get("condition"),
                                 "geometry_dist": None if geom_dist is None else round(geom_dist, 4),
                                 "virtual_fill": relit,
+                                "fill_info": fill_info,
                                 "liveness": {"print": round(float(probs[0]), 4),
                                              "real": round(real, 4),
                                              "replay": round(float(probs[2]), 4)},
