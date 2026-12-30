@@ -23,6 +23,9 @@ ARCFACE_TEMPLATE = np.array(
 )
 
 
+from .ov_backend import OpenVINOSession
+
+
 @dataclass
 class Detection:
     x: float
@@ -42,15 +45,10 @@ class Detection:
 
 
 class FaceEngine:
-    def __init__(self, models_dir: Path | str, intra_op_threads: int | None = None):
+    def __init__(self, models_dir: Path | str, intra_op_threads: int | None = None,
+                 device: str = "GPU"):
         self.models_dir = Path(models_dir)
-        if intra_op_threads:
-            so = ort.SessionOptions()
-            so.intra_op_num_threads = int(intra_op_threads)
-            so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-            self._so = so
-        else:
-            self._so = None
+        self.device = device
         yunet = self.models_dir / "yunet.onnx"
         arc = self.models_dir / "arcface_mbf.onnx"
         liveness = self.models_dir / "minifasnet_v2.onnx"
@@ -60,17 +58,17 @@ class FaceEngine:
         self.detector = cv2.FaceDetectorYN.create(
             str(yunet), "", (640, 480), 0.55, 0.4, 5000
         )
-        providers = ["CPUExecutionProvider"]
-        self.arc = ort.InferenceSession(str(arc), sess_options=self._so, providers=providers)
-        self.pad = ort.InferenceSession(str(liveness), sess_options=self._so, providers=providers)
-        self._arc_input = self.arc.get_inputs()[0].name
-        self._pad_input = self.pad.get_inputs()[0].name
+        # ArcFace and MiniFASNet run on OpenVINO (GPU preferred, CPU fallback)
+        self.arc = OpenVINOSession(str(arc), device=device, input_shape=(1, 3, 112, 112))
+        self.pad = OpenVINOSession(str(liveness), device=device, input_shape=(1, 3, 80, 80))
+        self._arc_input = self.arc.input_name
+        self._pad_input = self.pad.input_name
         self.mesh_engine = None
         mesh_path = self.models_dir / "face_mesh.onnx"
         if mesh_path.exists():
             try:
                 from .mesh import FaceMeshEngine
-                self.mesh_engine = FaceMeshEngine(mesh_path, session_options=self._so)
+                self.mesh_engine = FaceMeshEngine(mesh_path, device=device)
             except Exception:
                 self.mesh_engine = None
         self._warm()

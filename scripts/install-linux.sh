@@ -17,8 +17,16 @@ echo "$BK" > "$TARGET_HOME/univ-security-backups/LATEST_INSTALL"
 
 echo "== 1. Python dependencies (expects .venv next to repo) =="
 if [ ! -x "$ROOT/.venv/bin/python" ]; then
-  echo "Create the venv first: cd $ROOT && uv venv --system-site-packages --python /usr/bin/python3 .venv && uv pip install --python .venv/bin/python numpy opencv-python-headless onnxruntime pillow cryptography" >&2
+  echo "Create the venv first: cd $ROOT && uv venv --system-site-packages --python /usr/bin/python3 .venv && uv pip install --python .venv/bin/python numpy opencv-python-headless onnxruntime openvino pillow cryptography" >&2
   exit 1
+fi
+# GPU acceleration: Intel OpenVINO needs the Intel GPU compute runtime for
+# Iris Xe / Arc iGPU acceleration. Install it if pacman is available.
+if command -v pacman >/dev/null 2>&1; then
+  pacman -Q intel-compute-runtime level-zero-loader >/dev/null 2>&1 || \
+    echo "Tip: run 'sudo pacman -S intel-compute-runtime level-zero-loader' for Intel iGPU acceleration"
+elif command -v apt-get >/dev/null 2>&1; then
+  echo "Tip: install Intel GPU compute runtime: sudo apt-get install intel-compute-runtime intel-level-zero-gpu"
 fi
 if [ ! -f "$ROOT/models/yunet.onnx" ] || [ ! -f "$ROOT/models/arcface_mbf.onnx" ] || [ ! -f "$ROOT/models/minifasnet_v2.onnx" ] || [ ! -f "$ROOT/models/face_mesh.onnx" ]; then
   echo "Missing face models (including live 3D face_mesh.onnx). See $ROOT/models/README.md" >&2

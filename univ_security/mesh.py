@@ -17,6 +17,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from .ov_backend import OpenVINOSession
+
 # MediaPipe Face Mesh landmark indices used for canonicalisation.
 RIGHT_EYE_OUTER = 33
 LEFT_EYE_OUTER = 263
@@ -38,21 +40,22 @@ STABLE_INDICES = np.array([
 
 
 class FaceMeshEngine:
-    def __init__(self, model_path: Path | str, session_options=None):
-        import onnxruntime as ort
-
+    def __init__(self, model_path: Path | str, device: str = "GPU"):
         path = Path(model_path)
         if not path.exists():
             raise FileNotFoundError(f"missing face mesh model: {path}")
-        self.session = ort.InferenceSession(str(path), sess_options=session_options,
-                                            providers=["CPUExecutionProvider"])
-        self.input_name = self.session.get_inputs()[0].name
+        self.session = OpenVINOSession(str(model_path), device=device,
+                                       input_shape=(1, 3, 192, 192))
+        self.input_name = self.session.input_name
         self.input_size = 192
         self.num_landmarks = 468
         try:
-            shape = self.session.get_outputs()[0].shape
-            if shape and isinstance(shape[1], int):
-                self.num_landmarks = int(shape[1])
+            shape = self.session.output_names
+            # OpenVINO output shape detection via compiled model
+            if self.session._compiled is not None:
+                out_shape = self.session._compiled.outputs[0].shape
+                if len(out_shape) >= 2 and isinstance(out_shape[1], int):
+                    self.num_landmarks = int(out_shape[1])
         except Exception:
             pass
         self._warm()
