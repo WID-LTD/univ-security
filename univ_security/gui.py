@@ -825,16 +825,18 @@ class FaceEnrollWizard(QDialog):
         frame = self.cam.read()
         if frame is None:
             return
-        # Detect a dark room immediately and light the face with max panel
-        # brightness plus a white ring around the screen before requiring detection.
+        # Detect a dark / poorly lit room immediately and light the face with max
+        # panel brightness plus a white ring around the screen before requiring
+        # face detection. Uses full-frame mean (ambient) plus center p95 (face
+        # region) so backlit scenes and generally dim rooms both trigger.
         try:
             from .vision import FaceEngine
             st = FaceEngine.luma_stats(frame)
         except Exception:
-            st = {"mean": 255.0, "p95": 255.0}
-        if not self.dark_light_active and (st["mean"] < 58.0 or st["p95"] < 72.0):
+            st = {"mean": 255.0, "p95": 255.0, "center": 255.0}
+        if not self.dark_light_active and (st["mean"] < 85.0 or st["center"] < 90.0):
             self._dark_hits += 1
-            if self._dark_hits >= 2:
+            if self._dark_hits >= 1:
                 self._activate_dark_light()
         elif not self.dark_light_active:
             self._dark_hits = 0

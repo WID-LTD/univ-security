@@ -231,7 +231,7 @@ class FingerprintManagerUiTests(unittest.TestCase):
             dlg.cam = FakeCam(np.full((480, 640, 3), 8, dtype=np.uint8))
             dlg.engine = FakeEngine()
             dlg._on_frame()
-            self.assertFalse(dlg.dark_light_active)
+            self.assertTrue(dlg.dark_light_active)  # Activates on first dark frame now
             dlg._on_frame()
             self.assertTrue(dlg.dark_light_active)
             self.assertEqual(fake_illum.value, 96000)
