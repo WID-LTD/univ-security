@@ -361,6 +361,10 @@ class CameraPreview(QWidget):
         self.sweep = 0.0
         self.pulse = 0.0
         self.mesh_pts, self.mesh_edges = FaceMeshWidget._build_face()
+        # Preview performance: draw every Nth mesh point (468 -> ~117 points).
+        self._mesh_stride = 4
+        self._blur_dirty = True
+        self._frame_dirty = False
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._tick)
         self.timer.start(33)
@@ -376,39 +380,55 @@ class CameraPreview(QWidget):
         self.frame_h, self.frame_w = frame_bgr.shape[:2]
         rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
         # Blur everything that is not the primary, centred, upright face (privacy + focus).
-        # Blur everything that is not the primary, centred, upright face (privacy + focus).
-        # Keep blur mild so the user can still see themselves and position correctly;
-        # strong blur made the preview look like the scanner "wasn't picking up" the face.
-        sigma = 6 if primary_det is not None else 2
-        blurred = cv2.GaussianBlur(rgb, (0, 0), sigmaX=sigma, sigmaY=sigma)
-        rgb = rgb[:, ::-1, :]
-        blurred = blurred[:, ::-1, :]
-        self.qimg = self._to_qimage(rgb)
-        self.blur_qimg = self._to_qimage(blurred)
+        # Recompute blur only when the detection changes to save CPU.
+        if self._blur_dirty or primary_det is not self.det:
+            sigma = 6 if primary_det is not None else 2
+            blurred = cv2.GaussianBlur(rgb, (0, 0), sigmaX=sigma, sigmaY=sigma)
+            rgb = rgb[:, ::-1, :]
+            blurred = blurred[:, ::-1, :]
+            self.qimg = self._to_qimage(rgb)
+            self.blur_qimg = self._to_qimage(blurred)
+            self._blur_dirty = False
+        else:
+            # Just swap in the new sharp frame, reuse existing blur.
+            rgb = rgb[:, ::-1, :]
+            self.qimg = self._to_qimage(rgb)
         self.det = primary_det
         self.guidance = guidance
+        self._frame_dirty = True
         self.update()
 
     def set_state(self, state: str) -> None:
         self.state = state
+        self._blur_dirty = True
+        self._frame_dirty = True
         self.update()
 
     def set_phase(self, phase: str) -> None:
         self.phase = phase
+        self._blur_dirty = True
+        self._frame_dirty = True
         self.update()
 
     def set_mesh(self, points) -> None:
         """Attach the real live 3D mesh (full-frame coordinates) or None."""
         self.mesh_points = points
+        self._blur_dirty = True  # new mesh usually means new frame
+        self._frame_dirty = True
         self.update()
 
     def _tick(self) -> None:
         self.sweep = (self.sweep + 0.028) % 1.0
         self.pulse += 0.08
         if self.state in ("capturing", "preview"):
-            self.update()
+            # Only repaint if new frame data arrived; avoids wasting CPU on
+            # identical frames when the camera stalls.
+            if self._frame_dirty:
+                self._frame_dirty = False
+                self.update()
 
     def paintEvent(self, event) -> None:
+        self._frame_dirty = False
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         rect = QRectF(self.rect()).adjusted(4, 4, -4, -4)
@@ -509,7 +529,12 @@ class CameraPreview(QWidget):
             if self.mesh_points is not None and len(self.mesh_points) > 0:
                 pts = np.asarray(self.mesh_points, dtype=np.float32).reshape(-1, 3)
                 zspan = float(np.percentile(pts[:, 2], 95) - np.percentile(pts[:, 2], 5)) if len(pts) > 8 else 1.0
-                for (x, y, z) in pts:
+                # Batch all mesh points into a single path for one draw call.
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+                mesh_path = QPainterPath()
+                for i in range(0, len(pts), self._mesh_stride):
+                    x, y, z = pts[i]
                     if not np.isfinite([x, y, z]).all():
                         continue
                     if x < 0 or y < 0 or x > self.frame_w or y > self.frame_h:
@@ -518,10 +543,12 @@ class CameraPreview(QWidget):
                     py = img_rect.top() + y * sy
                     depth = float(np.clip((z - np.percentile(pts[:, 2], 5)) / max(zspan, 1e-3), 0.0, 1.0))
                     a = int(90 + 135 * depth)
-                    p.setPen(Qt.PenStyle.NoPen)
-                    p.setBrush(QColor(mesh_accent.red(), mesh_accent.green(), mesh_accent.blue(), a))
                     r = 1.15 + 0.75 * depth
-                    p.drawEllipse(QPointF(px, py), r, r)
+                    col = QColor(mesh_accent.red(), mesh_accent.green(), mesh_accent.blue(), a)
+                    p.setBrush(QBrush(col))
+                    mesh_path.addEllipse(QPointF(px, py), r, r)
+                p.drawPath(mesh_path)
+                p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
             else:
                 # stylised fallback while the mesh model warms up
                 for (x, y, z) in self.mesh_pts:
@@ -694,6 +721,10 @@ class FaceEnrollWizard(QDialog):
         self.illum_lease: IlluminationLease | None = None
         self.light_ring = None
         self._dark_hits = 0
+        # Detection runs every frame by default; skip every other frame to save CPU.
+        self._detect_skip = 0
+        self._cached_dets: list = []
+        self._cached_work_frame = None
 
         self.setWindowTitle("Facial Scan Setup — UNIV SECURITY")
         self.resize(1020, 660)
@@ -844,7 +875,17 @@ class FaceEnrollWizard(QDialog):
         dets = []
         if self.engine is not None:
             try:
-                work_frame, dets, _method = self.engine.detect_best(frame, thorough=bool(self.dark_light_active))
+                # Detect every other frame to save CPU; reuse last detection in between.
+                if self._detect_skip <= 0:
+                    work_frame, dets, _method = self.engine.detect_best(
+                        frame, thorough=bool(self.dark_light_active))
+                    self._cached_dets = dets
+                    self._cached_work_frame = work_frame
+                    self._detect_skip = 2
+                else:
+                    self._detect_skip -= 1
+                    dets = self._cached_dets
+                    work_frame = self._cached_work_frame if self._cached_work_frame is not None else frame
             except Exception:
                 dets = []
         primary = None
